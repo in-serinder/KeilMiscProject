@@ -34,6 +34,7 @@
 #define __CHANNEL_CTL_H_
 
 void ChannelSet_Init(void);
+void ChannelApplyCode(uint8_t code); /* 安全换挡：0=5V 1=36V 2=250V 3=600V */
 void ChannelSet_Route_HV(void);
 void ChannelSet_Route_LV(void);
 void ChannelSet_HV_600V(void);

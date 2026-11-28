@@ -1,19 +1,24 @@
 /**
  * @file    main.c
- * @brief   自动量程电压测量仪主程序
+ * @brief   自动量程峰值辅助仪 —— 1 s 全窗口连续采集
  *
- * 业务逻辑说明：
- *   Step1 - 开机初始化所有硬件，继电器默认 NC 状态 = 600V 挡位
- *   Step2 - 通过 800V 侦察通道检测电压，自动路由到合适挡位
- *   常驻任务：
- *     - 间插读取指定挡位电压 | 间插读取800V侦察通道做安全切换
- *     - 基于800V侦察电压做多周期消抖拨挡（滞回判断）
- *     - 电压突变安全机制（浮动阈值快速切换）
- *     - 记录峰值/谷值并显示
- *     - 每周期结束绿灯闪烁
+ * 与原版的核心区别：
+ *   原版：每秒抽 20 个点，每点又是 16 次转换的平均，剩余 950ms 在 Delay
+ *        → 等效 20 SPS，占空比 0.46%，测不到峰值
+ *   现版：ADC 连续转换 + DMA 循环搬运，硬件自由运行整 1 s，
+ *        DMA 半满/全满中断里对 512 点做 min/max 归并
+ *        → 1 s 内约 46 万个转换点全部参与比较，无空窗
  *
- * 周期 = 1s，工作流：
- *   间插ADC读取 → 安全切换/消抖判断 → 整理峰值谷值 → 显示 → 绿灯闪烁
+ * 工作流（每个窗口）：
+ *   ADC_StartWindow(当前挡位) → 连续采集 1 s（期间每 200ms 刷新一次运行峰值）
+ *   → ADC_StopWindow → 取 raw 最大值/最小值 → 换算 → 显示 → 量程决策 → 换挡
+ *
+ * 量程决策只看本窗口的实测峰值，不再需要 800V 侦察通道参与：
+ *   - 饱和（raw >= SAT_RAW）        → 立即升挡，并放弃本窗口提前重采
+ *   - peak < 0.50 × 低一挡满量程    → 立即降挡（把握很大）
+ *   - peak < 0.85 × 低一挡满量程    → 连续 2 个窗口确认后降挡
+ *   - 换挡后锁定 2 个窗口，避免临界来回跳
+ * 换挡只发生在窗口边界，保证 peak / valley 来自同一个分压比。
  */
 #include "ADC.h"
 #include "Channel_Ctl.h"
@@ -26,391 +31,268 @@
 #include "stm32f10x.h"
 
 /* ==================================================================
- * 宏定义
+ * 配置
  * ================================================================== */
 
-/** 挡位编码：0=5V, 1=36V, 2=250V, 3=600V */
-#define CH_CODE_5V 0
-#define CH_CODE_36V 1
-#define CH_CODE_250V 2
-#define CH_CODE_600V 3
+/** 挡位数量：0=5V 1=36V 2=250V 3=600V */
+#define RANGE_NUM 4
 
-/** 电压门限（伏） */
-#define THRESH_5V_UP 5.0     /**< 5V→36V 升挡门限 */
-#define THRESH_36V_UP 36.0   /**< 36V→250V 升挡门限 */
-#define THRESH_250V_UP 250.0 /**< 250V→600V 升挡门限 */
-#define THRESH_250V_DN 225.0 /**< 600V→250V 降挡门限 */
-#define THRESH_36V_DN 32.0   /**< 250V→36V 降挡门限 */
-#define THRESH_5V_DN 4.5     /**< 36V→5V 降挡门限 */
+/** 测量窗口长度（ms）——"1s 内最高/最低电压"的定义长度 */
+#define WINDOW_MS 1000
 
-/** 电压突变浮动阈值（伏），超过此值视为剧变，立即切换 */
-#define JITTER_THRESHOLD 0.8
+/** 窗口内分成几段刷新显示（段数 × 段长 = 窗口长度） */
+#define WINDOW_SLICES 5
+#define SLICE_MS (WINDOW_MS / WINDOW_SLICES)
 
-/** 消抖周期数：电压连续 N 个周期稳定在目标挡位范围内才切换 */
-#define DEBOUNCE_CYCLES 3
+/** TIM3 计数单位是 100us，换算成 tick */
+#define WINDOW_TICKS (WINDOW_MS * 10)
+#define SLICE_TICKS (SLICE_MS * 10)
 
-/** 挡位锁定周期数（切换后锁定，防止来回抖动） */
-#define LOCK_CYCLES 5
+/** 原始码 >= 此值视为该挡位饱和 */
+#define SAT_RAW 4088
 
-/** 每个周期内对侦察通道的采样次数（间插在挡位采样中一起做） */
-#define SCOUT_SAMPLES 20
+/** 降挡门限系数（相对低一挡的满量程） */
+#define DOWN_FACTOR 0.85      /**< 常规降挡：peak < 0.85 × 低挡满量程 */
+#define DOWN_FAST_FACTOR 0.50 /**< 大幅降挡：peak < 0.50 × 低挡满量程，不必等消抖 */
+#define DEBOUNCE_WINDOWS 2    /**< 常规降挡需要连续确认的窗口数 */
+#define LOCK_WINDOWS 2        /**< 换挡后锁定的窗口数 */
 
-/** 每个周期内对指定挡位的采样次数 */
-#define CHAN_SAMPLES 20
-
-/** 滑动窗口大小（用于消抖平均） */
-#define WINDOW_SIZE 10
-
-/** ADC 参考电压 */
-#define VREF 3.3
-#define ADC_MAX 4095.0
-
-/** 800V 通道分压比因子 = (R1+R2)/R2 */
-#define DIV_800V_FACTOR ((2400000.0 + 10000.0) / 10000.0)
+/** 开机执行 3.5 秒数码管自检（不需要就改成 0） */
+#define BOOT_SELFTEST 1
 
 /* ==================================================================
- * 挡位编码 ↔ 实际电压值 转换表
+ * 挡位表
+ * ================================================================== */
+
+/** 面板显示用的标称电压 */
+static const uint16_t kLabel[RANGE_NUM] = {5, 36, 250, 600};
+
+/** 每个挡位对应的 ADC 通道 */
+static const uint8_t kAdcCh[RANGE_NUM] = {ADC_5V_CH, ADC_36V_CH, ADC_240V_CH,
+                                          ADC_600V_CH};
+
+/** 每个挡位的实际满量程电压（由分压比算出，运行时填充） */
+static double kFullScale[RANGE_NUM];
+
+/* ==================================================================
+ * 工具函数
  * ================================================================== */
 
 /**
- * @brief 挡位编码转通道电压标称值
+ * @brief 按电压粗判挡位（仅用于开机侦察）
  */
-static uint16_t CodeToVoltage(uint8_t code) {
-  static const uint16_t table[] = {5, 36, 250, 600};
-  return table[code];
-}
-
-/**
- * @brief 挡位编码执行继电器切换
- */
-static void CodeSwitchChannel(uint8_t code) {
-  switch (code) {
-  case CH_CODE_5V:
-    ChannelSet_5V();
-    break;
-  case CH_CODE_36V:
-    ChannelSet_36V();
-    break;
-  case CH_CODE_250V:
-    ChannelSet_250V();
-    break;
-  case CH_CODE_600V:
-    ChannelSet_600V();
-    break;
-  default:
-    ChannelSet_600V();
-    break;
+static uint8_t RangeFromVolts(double v) {
+  if (v < 4.2) {
+    return 0;
   }
+  if (v < 30.0) {
+    return 1;
+  }
+  if (v < 200.0) {
+    return 2;
+  }
+  return 3;
 }
 
 /**
- * @brief 根据 800V 侦察电压判断目标挡位编码
+ * @brief 用当前窗口的运行值刷新显示（窗口进行中调用）
+ */
+static void ShowLive(uint8_t code) {
+  uint16_t rmax, rmin;
+
+  if (ADC_GetWindowCount() == 0) {
+    return;
+  }
+  rmax = ADC_GetWindowMax();
+  rmin = ADC_GetWindowMin();
+
+  Display_PeakVoltage(ADC_RawToVolts(rmax, kAdcCh[code]),
+                      ADC_RawToVolts(rmin, kAdcCh[code]));
+  Display_Channel(kLabel[code]);
+}
+
+/**
+ * @brief 换挡 + MAX7219 配置看护
  *
- * 带滞回防止临界抖动:
- *   - 升挡用较高的门限
- *   - 降挡用较低的门限
+ * 继电器线圈动作的瞬间反电动势会拉低 5V，MAX7219 容易因此 POR 回到
+ * shutdown —— 表现为整屏熄灭而 TM1637（另一颗芯片）照常显示。
+ * 所以每次换挡后立刻重写一次配置寄存器（只写寄存器不动显存，无闪烁）。
+ * 旧版靠 main 里"每 5 秒 MAX7219_ReInit()"兜底，重写主循环时被删掉了，
+ * 一熄灭就再也回不来，这就是现在 MAX7219 不显示的根因。
  */
-static uint8_t ScoutToTargetCode(double scout_v, uint8_t current_code) {
-  uint16_t cur_v = CodeToVoltage(current_code);
-
-  if (current_code < CH_CODE_600V && scout_v >= THRESH_250V_UP) {
-    return CH_CODE_600V;
-  }
-  if (current_code < CH_CODE_250V && scout_v >= THRESH_36V_UP) {
-    return CH_CODE_250V;
-  }
-  if (current_code < CH_CODE_36V && scout_v >= THRESH_5V_UP) {
-    return CH_CODE_36V;
-  }
-
-  if (current_code > CH_CODE_5V && scout_v < THRESH_5V_DN) {
-    return CH_CODE_5V;
-  }
-  if (current_code > CH_CODE_36V && scout_v < THRESH_36V_DN) {
-    return CH_CODE_36V;
-  }
-  if (current_code > CH_CODE_250V && scout_v < THRESH_250V_DN) {
-    return CH_CODE_250V;
-  }
-
-  return current_code; /* 未超门限，保持当前挡位 */
-}
-
-/**
- * @brief 读取指定挡位的实际电压值
- */
-static double ReadChannelVoltage(uint8_t code) {
-  switch (code) {
-  case CH_CODE_600V:
-    return ADC_Get600V();
-  case CH_CODE_250V:
-    return ADC_Get240V();
-  case CH_CODE_36V:
-    return ADC_Get36V();
-  case CH_CODE_5V:
-    return ADC_Get5V();
-  default:
-    return ADC_Get800V();
-  }
+static void RangeApply(uint8_t code) {
+  ChannelApplyCode(code);
+  MAX7219_ReInit();
 }
 
 /* ==================================================================
  * 主函数
  * ================================================================== */
 int main(void) {
-  /* ---- 局部变量 ---- */
-  uint8_t i;
-  uint8_t current_code;         /* 当前挡位编码 */
-  uint16_t current_ch;          /* 当前挡位标称电压 */
-  uint8_t target_code;          /* 消抖后目标挡位编码 */
-  uint8_t debounce_counter = 0; /* 消抖计数器 */
-  uint8_t lock_counter = 0;     /* 切换锁定计数器 */
+  uint8_t code;         /* 当前挡位编码 */
+  uint8_t i;            /* 循环变量 */
+  uint8_t aborted;      /* 本窗口是否因饱和提前放弃 */
+  uint8_t saturated;    /* 本窗口是否饱和 */
+  uint8_t dn_cnt = 0;   /* 降挡消抖计数 */
+  uint8_t lock = 0;     /* 换挡锁定计数 */
 
-  double scout_v;          /* 单次 800V 侦察值 */
-  double scout_acc;        /* 周期内侦察 ADC 累加值 */
-  double scout_avg;        /* 周期内侦察平均值 */
-  double last_scout = 0.0; /* 上一周期侦察平均值 */
-  double scout_change;     /* 侦察变化量 */
-
-  double ch_voltage;        /* 当前挡位单次采样值 */
-  double ch_peak = 0.0;     /* 当前周期峰值 */
-  double ch_valley = 1.0e9; /* 当前周期谷值 */
-  double ch_acc;            /* 当前挡位采样累加值 */
-
-  double window_buf[WINDOW_SIZE]; /* 滑动窗口 */
-  uint8_t window_idx = 0;
-  double window_sum = 0.0;
-
-  double display_peak = 0.0;   /* 上次显示的峰值（用于去冗余刷新） */
-  double display_valley = 0.0; /* 上次显示的谷值 */
-
-  uint32_t tick_5s = 0;     /* 5秒周期计数器 */
-  uint8_t fast_switch_flag; /* 本周期是否发生了快速切换 */
+  uint16_t rmax, rmin;
+  uint16_t t_start, t_slice;
+  uint32_t n;
+  double peak, valley, scout;
 
   /* ==============================================================
    * Step 1: 硬件初始化
    * ============================================================== */
   UART_Init();
-  UART_SendString("\r\n========== System Start ==========\r\n");
+  UART_SendString("\r\n==== Peak Assistant: 1s continuous capture ====\r\n");
 
   LED_Init();
   Display_Init();    /* 内部调用 MAX7219_Init + TM1637_Init */
   ChannelSet_Init(); /* 默认所有继电器 NC → 600V 挡位 */
   VoltageADC_Init();
+  Tick_Init(); /* TIM3 10kHz，用于精确的 1s 窗口计时 */
 
-  /* 初始挡位 = 600V（NC 默认状态） */
-  current_code = CH_CODE_600V;
-  current_ch = 600;
+  for (i = 0; i < RANGE_NUM; i++) {
+    kFullScale[i] = ADC_ChFullScale(kAdcCh[i]);
+  }
 
   /* ==============================================================
-   * Step 2: 通过 800V 侦察通道检测，自动路由到合适挡位
+   * Step 2: 开机侦察
+   * --------------------------------------------------------------
+   * 800V 通道串了 2.4M，任何挡位下都安全，可以直接用它测。
+   * 这里开一个 40ms 的连续窗口取峰值（覆盖 50Hz 两个周期），
+   * 而不是单点读取，避免开机时正好落在交流过零点上。
    * ============================================================== */
-  LED_GREEN_On();
-  scout_acc = 0.0;
-  for (i = 0; i < 5; i++) {
-    scout_acc += ADC_Get800V();
-    Delay_ms(5);
+  ADC_StartWindow(ADC_800V_CH);
+  Delay_ms(40);
+  ADC_StopWindow();
+
+  n = ADC_GetWindowCount();
+  scout = ADC_RawToVolts(ADC_GetWindowMax(), ADC_800V_CH);
+  if (n < 1000) {
+    /* DMA 通路没跑起来：宁可停在最安全的挡位并报警 */
+    UART_Printf("[FATAL] DMA count=%lu, ADC path dead\r\n", n);
+    code = RANGE_NUM - 1;
+  } else {
+    code = RangeFromVolts(scout);
   }
-  scout_avg = scout_acc / 5.0;
-  LED_GREEN_Off();
 
-  target_code = ScoutToTargetCode(scout_avg, current_code);
-  if (target_code != current_code) {
-    current_code = target_code;
-    current_ch = CodeToVoltage(current_code);
-    CodeSwitchChannel(current_code);
-    Delay_ms(20); /* 继电器稳定延时 */
-  }
-  lock_counter = LOCK_CYCLES; /* 开机切换后锁定 */
+  RangeApply(code);
+  UART_Printf("[BOOT] scout=%.2fV n=%lu -> %uV (FS %.1fV)\r\n", scout, n,
+              kLabel[code], kFullScale[code]);
 
-  /* 初始化滑动窗口 */
-  for (i = 0; i < WINDOW_SIZE; i++) {
-    window_buf[i] = scout_avg;
-  }
-  window_sum = scout_avg * WINDOW_SIZE;
-
-  /* 自检 + 显示当前通道 */
-  Display_QuickSelfTest(current_ch);
-  Display_NoInput(); /* 自检后立即显示 "NON.V" 占位，避免黑屏 */
-  Display_Channel(current_ch);
-
-  /* 初始化显示缓存 */
-  display_peak = -1.0; /* 初始化为负值，确保第一次进入主循环一定会刷新 */
-  display_valley = -1.0;
-
-  UART_Printf("[INIT] Scout=%.2fV, Channel=%dV\r\n", scout_avg, current_ch);
+#if BOOT_SELFTEST
+  Display_QuickSelfTest(kLabel[code]);
+#endif
+  Display_Channel(kLabel[code]);
 
   /* ==============================================================
-   * 主循环（每个周期 ≈ 1 秒）
+   * Step 3: 主循环，每个窗口 ≈ 1 s
    * ============================================================== */
   while (1) {
-    fast_switch_flag = 0;
-    ch_peak = 0.0;
-    ch_valley = 1.0e9;
-    ch_acc = 0.0;
-    scout_acc = 0.0;
+    aborted = 0;
 
-    /* ------------------------------------------------------------
-     * 间插采样：交替读取【当前挡位电压】和【800V 侦察电压】
-     *
-     * 顺序：挡位1 → 侦察1 → 挡位2 → 侦察2 → ...
-     * 这样在 1 秒周期内，两个通道的采样均匀分布，实时性更好
-     *
-     * 后半部分（最后几个采样点）专门用于快速安全切换判断
-     * ---------------------------------------------------------- */
+    ADC_StartWindow(kAdcCh[code]);
+    t_start = Tick_10kHz();
+    t_slice = t_start;
 
-    /* 第一阶段：正常间插采样（挡位 + 侦察交错） */
-    for (i = 0; i < CHAN_SAMPLES && i < SCOUT_SAMPLES; i++) {
-      /* 读当前挡位电压 */
-      ch_voltage = ReadChannelVoltage(current_code);
-      ch_acc += ch_voltage;
-      if (ch_voltage > ch_peak)
-        ch_peak = ch_voltage;
-      if (ch_voltage < ch_valley)
-        ch_valley = ch_voltage;
+    /* ---- 采集窗口：硬件自由跑，主循环只做饱和监测和显示刷新 ----
+     * 窗口长度由 TIM3 计时，和显示刷新耗时完全解耦，
+     * 永远是 1.000 s（旧版靠 Delay_ms 累加，会被显示/打印拖长） */
+    while (!Tick_Elapsed(t_start, WINDOW_TICKS)) {
 
-      /* 读 800V 侦察电压 */
-      scout_v = ADC_Get800V();
-      scout_acc += scout_v;
+      /* 提前发现饱和：不用跑完整个窗口，立刻升挡重采 */
+      if (ADC_GetWindowMax() >= SAT_RAW && code < RANGE_NUM - 1) {
+        aborted = 1;
+        break;
+      }
 
-      /* 安全检查：突变检测 —— 与上次侦察值比较 */
-      scout_change = scout_v - last_scout;
-      if (scout_change < 0)
-        scout_change = -scout_change;
-
-      if (scout_change > JITTER_THRESHOLD) {
-        /* 电压剧变，立即重新路由 */
-        target_code = ScoutToTargetCode(scout_v, current_code);
-        if (target_code != current_code) {
-          current_code = target_code;
-          current_ch = CodeToVoltage(current_code);
-          CodeSwitchChannel(current_code);
-          Delay_ms(20);
-
-          /* 切换后重置内部状态 */
-          lock_counter = LOCK_CYCLES;
-          debounce_counter = 0;
-          fast_switch_flag = 1;
-
-          UART_Printf("[SAFETY_JMP] Scout=%.2fV, Channel=%dV\r\n", scout_v,
-                      current_ch);
-
-          /* 切换后立即重新初始化本周期采样值 */
-          ch_peak = ReadChannelVoltage(current_code);
-          ch_valley = ch_peak;
-          ch_acc = ch_peak;
-          break; /* 退出采样循环，进入整理阶段 */
-        }
+      if (Tick_Elapsed(t_slice, SLICE_TICKS)) {
+        t_slice += SLICE_TICKS;
+        ShowLive(code);
       }
     }
 
-    /* 第二阶段：如果未发生切换，继续完成剩余采样 */
-    if (!fast_switch_flag) {
-      uint8_t remaining =
-          (CHAN_SAMPLES > SCOUT_SAMPLES) ? CHAN_SAMPLES : SCOUT_SAMPLES;
+    ADC_StopWindow();
 
-      for (; i < remaining; i++) {
-        if (i < CHAN_SAMPLES) {
-          ch_voltage = ReadChannelVoltage(current_code);
-          ch_acc += ch_voltage;
-          if (ch_voltage > ch_peak)
-            ch_peak = ch_voltage;
-          if (ch_voltage < ch_valley)
-            ch_valley = ch_voltage;
-        }
-        if (i < SCOUT_SAMPLES) {
-          scout_acc += ADC_Get800V();
-        }
-      }
-    }
+    /* 兜底自愈：每窗口重写一次 MAX7219 配置寄存器（约 1ms，不碰显存不闪烁）。
+     * 即使被工频/继电器干扰打成 shutdown，最多 1 秒就能自己亮回来。 */
+    MAX7219_ReInit();
 
-    /* 计算周期内侦察平均值 */
-    scout_avg = scout_acc / SCOUT_SAMPLES;
-
-    /* 更新滑动窗口 */
-    window_sum -= window_buf[window_idx];
-    window_buf[window_idx] = scout_avg;
-    window_sum += scout_avg;
-    window_idx = (window_idx + 1) % WINDOW_SIZE;
-    double window_avg = window_sum / WINDOW_SIZE;
-
-    /* ------------------------------------------------------------
-     * 消抖拨挡逻辑
-     * ------------------------------------------------------------
-     *
-     * 原理：
-     *   1. 用滑动平均 window_avg 判断目标挡位
-     *   2. 如果目标 != 当前，debounce_counter++，连续 N 次才切换
-     *   3. 如果目标 == 当前，debounce_counter 归零
-     *   4. 切换后进入锁定期，期间不执行消抖判断
-     */
-    if (!fast_switch_flag && lock_counter == 0) {
-      target_code = ScoutToTargetCode(window_avg, current_code);
-
-      if (target_code != current_code) {
-        debounce_counter++;
-        if (debounce_counter >= DEBOUNCE_CYCLES) {
-          /* 稳定超过 N 个周期，执行切换 */
-          current_code = target_code;
-          current_ch = CodeToVoltage(current_code);
-          CodeSwitchChannel(current_code);
-          Delay_ms(20);
-          lock_counter = LOCK_CYCLES;
-          debounce_counter = 0;
-
-          UART_Printf("[DEBOUNCE] Avg=%.2fV, Channel=%dV\r\n", window_avg,
-                      current_ch);
-        }
-      } else {
-        debounce_counter = 0;
-      }
-    }
-
-    /* 锁定倒计时 */
-    if (lock_counter > 0) {
-      lock_counter--;
-    }
-
-    /* 更新上一周期侦察值 */
-    last_scout = scout_avg;
-
-    /* ------------------------------------------------------------
-     * 显示更新（去冗余刷新）
-     * ---------------------------------------------------------- */
-    double diff_p = ch_peak - display_peak;
-    if (diff_p < 0)
-      diff_p = -diff_p;
-    double diff_v = ch_valley - display_valley;
-    if (diff_v < 0)
-      diff_v = -diff_v;
-
-    if (diff_p > 0.05 || diff_v > 0.05) {
-      Display_PeakVoltage(ch_peak, ch_valley);
-      display_peak = ch_peak;
-      display_valley = ch_valley;
-    }
-    Display_Channel(current_ch);
-
-    /* ------------------------------------------------------------
-     * 定时维护：每 5 个周期（≈5秒）重新初始化 MAX7219 配置
-     * 防止偶发 SPI 通讯错乱导致显示熄灭
-     * ---------------------------------------------------------- */
-    tick_5s++;
-    if (tick_5s >= 5) {
-      tick_5s = 0;
-      MAX7219_ReInit();
-      Display_PeakVoltage(ch_peak, ch_valley);
-      UART_PrintAllADC();
-    }
-
-    /* ------------------------------------------------------------
-     * 周期结束：绿灯闪烁提示
-     * ---------------------------------------------------------- */
+    /* 窗口结束提示：绿灯短闪，表示"这一秒采完了" */
     LED_GREEN_On();
-    Delay_ms(50);
+    Delay_ms(10);
     LED_GREEN_Off();
 
-    /* 等待完成 1 秒周期（扣除已消耗时间） */
-    Delay_ms(950);
+    if (aborted) {
+      code++;
+      RangeApply(code);
+      dn_cnt = 0;
+      lock = LOCK_WINDOWS;
+      UART_Printf("[SAT_UP] -> %uV\r\n", kLabel[code]);
+      continue;
+    }
+
+    /* ---- 窗口结束：取极值 ---- */
+    rmax = ADC_GetWindowMax();
+    rmin = ADC_GetWindowMin();
+    n = ADC_GetWindowCount();
+
+    if (n == 0) {
+      /* 采集异常：重开窗口，别把 0/65535 当结果用 */
+      UART_SendString("[ERR] empty window\r\n");
+      continue;
+    }
+
+    peak = ADC_RawToVolts(rmax, kAdcCh[code]);
+    valley = ADC_RawToVolts(rmin, kAdcCh[code]);
+    saturated = (rmax >= SAT_RAW);
+
+    if (saturated) {
+      Display_OverRange(); /* 顶挡仍饱和：超量程 */
+    } else {
+      Display_PeakVoltage(peak, valley);
+    }
+    Display_Channel(kLabel[code]);
+
+    UART_Printf("[WIN] %uV peak=%.3f min=%.3f n=%lu%s\r\n", kLabel[code], peak,
+                valley, n, saturated ? " OVER" : "");
+
+    /* ---- 量程决策（只在窗口边界做） ---- */
+    if (lock > 0) {
+      lock--;
+    }
+
+    if (saturated) {
+      /* 已经顶到最高挡就保持，显示 OL */
+      if (code < RANGE_NUM - 1) {
+        code++;
+        RangeApply(code);
+        UART_Printf("[UP] sat -> %uV\r\n", kLabel[code]);
+      }
+      dn_cnt = 0;
+      lock = LOCK_WINDOWS;
+    } else if (code > 0 && peak < DOWN_FAST_FACTOR * kFullScale[code - 1]) {
+      code--;
+      RangeApply(code);
+      dn_cnt = 0;
+      lock = LOCK_WINDOWS;
+      UART_Printf("[DOWN] fast -> %uV\r\n", kLabel[code]);
+    } else if (code > 0 && peak < DOWN_FACTOR * kFullScale[code - 1]) {
+      if (lock == 0) {
+        if (++dn_cnt >= DEBOUNCE_WINDOWS) {
+          code--;
+          RangeApply(code);
+          dn_cnt = 0;
+          lock = LOCK_WINDOWS;
+          UART_Printf("[DOWN] -> %uV\r\n", kLabel[code]);
+        }
+      } else {
+        dn_cnt = 0;
+      }
+    } else {
+      dn_cnt = 0;
+    }
   }
 }

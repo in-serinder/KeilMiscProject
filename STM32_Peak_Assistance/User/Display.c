@@ -278,7 +278,10 @@ void Display_PeakVoltage(double voltage_peak, double voltage_threshold) {
   Display_4DigitVoltage(1, voltage_peak, &peak_mv);
   Display_4DigitVoltage(5, voltage_threshold, &th_mv);
 
-  if (peak_mv || th_mv)
+  // 红 LED 只跟随"峰值"的单位：谷值侧经常是 0.000（交流负半周被削平），
+  // 若跟着谷值走会导致红灯常亮，失去"当前是 mV 档"的提示意义
+  (void)th_mv;
+  if (peak_mv)
     LED_RED_On();
   else
     LED_RED_Off();
@@ -335,6 +338,30 @@ void Display_NoInput(void) {
   TM1637_DisplayRaw(2, 0x7E); // O
   TM1637_DisplayRaw(3, 0x80); // .
   TM1637_DisplayRaw(4, 0x80); // .
+}
+
+/**
+ * @brief 超量程提示：MAX7219 显示 "OL"，TM1637 保留挡位，红 LED 常亮
+ *
+ * 与 Display_NoInput 同样的做法：临时切到不译码模式写段码，写完切回
+ * BCD 译码模式，避免影响后续 Display_4DigitVoltage 的正常显示。
+ *
+ * 段码（同 Display_NoInput 的位序：bit7=DP, bit6=A ... bit0=G）：
+ *   O: A,B,C,D,E,F -> 0x7E
+ *   L: D,E,F       -> 0x0E
+ */
+void Display_OverRange(void) {
+  uint8_t i;
+
+  MAX7219_Write(MAX7219_DECODEMODE, 0x00);
+  MAX7219_Display(1, 0x7E, 0); /* O */
+  MAX7219_Display(2, 0x0E, 0); /* L */
+  for (i = 3; i <= 8; i++) {
+    MAX7219_Display(i, 0x00, 0);
+  }
+  MAX7219_Write(MAX7219_DECODEMODE, 0xFF);
+
+  LED_RED_On();
 }
 
 void Display_QuickSelfTest(uint16_t channel) {

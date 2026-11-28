@@ -44,17 +44,26 @@ void MAX7219_Write(uint8_t address, uint8_t dat) {
   Delay_us(10); // 两次写入之间留出间隔
 }
 
+/**
+ * @brief 重写 MAX7219 的 5 个配置寄存器（不碰显存，所以不会闪）
+ *
+ * 用途：继电器线圈动作时，反电动势/电源跌落会让 MAX7219 重新 POR 回到
+ * shutdown，表现为"整屏全黑但 TM1637 正常"（数据还在显存里，只是显示关了）。
+ * 每写一次这 5 个寄存器即可恢复，显存内容不受影响。
+ *
+ * 强度与 MAX7219_Init() 保持一致(0x0C)，否则每次维护后亮度会跳变。
+ */
 void MAX7219_ReInit(void) {
-  MAX7219_Write(MAX7219_SHUTDOWN, 0x01);
-  Delay_ms(1);
+  MAX7219_Write(MAX7219_SHUTDOWN, 0x01); /* 退出 shutdown，开显示 */
+  Delay_us(100);                         /* 寄存器写入无需毫秒级等待 */
   MAX7219_Write(MAX7219_DISPLAYTEST, 0x00);
-  Delay_ms(1);
-  MAX7219_Write(MAX7219_SCANLIMIT, 0x07);
-  Delay_ms(1);
-  MAX7219_Write(MAX7219_DECODEMODE, 0xFF);
-  Delay_ms(1);
-  MAX7219_Write(MAX7219_INTENSITY, 0x08);
-  Delay_ms(1);
+  Delay_us(100);
+  MAX7219_Write(MAX7219_SCANLIMIT, 0x07); /* 8 位全扫描 */
+  Delay_us(100);
+  MAX7219_Write(MAX7219_DECODEMODE, 0xFF); /* BCD 译码 */
+  Delay_us(100);
+  MAX7219_Write(MAX7219_INTENSITY, 0x0C);
+  Delay_us(100);
 }
 
 void MAX7219_Init(void) {

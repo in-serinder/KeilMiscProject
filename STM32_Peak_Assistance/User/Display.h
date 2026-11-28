@@ -16,6 +16,7 @@ void Display_DigitTest(void);
 void Display_QuickSelfTest(uint16_t channel);
 void Display_PeakVoltage(double voltage_peak, double voltage_threshold);
 void Display_NoInput(void); // 显示 "NON.V" 占位
+void Display_OverRange(void); // 显示 "OL" 超量程
 
 void Test_MAX7219(void);
 void Test_TM1637(void);
