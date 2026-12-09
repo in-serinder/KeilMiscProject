@@ -1,0 +1,75 @@
+C51 COMPILER V9.59.0.0   DELAY                                                             12/10/2026 00:09:28 PAGE 1   
+
+
+C51 COMPILER V9.59.0.0, COMPILATION OF MODULE DELAY
+OBJECT MODULE PLACED IN .\Objects\delay.obj
+COMPILER INVOKED BY: D:\Keil_v5\C51\BIN\C51.EXE delay.c OPTIMIZE(8,SPEED) BROWSE INCDIR(.\;.\hardware) DEBUG OBJECTEXTEN
+                    -D PRINT(.\Listings\delay.lst) TABS(2) OBJECT(.\Objects\delay.obj)
+
+line level    source
+
+   1          #include "delay.h"
+   2          
+   3          /* ============================================================================
+   4           * delay.c — 硬件定时器做延时（T1，16 位自动重装，12T）
+   5           *
+   6           * 为什么不用软件空循环：C51 的循环耗时随优化级别/编译器版本变化，
+   7           * 换台电脑编译出来的延时就变了。用 T1 数机器周期，误差只有分频比的小数部
+             -分。
+   8           *
+   9           *   FOSC/12 = 921600Hz → 1ms = 921.6 个计数，取 922（+0.04%）
+  10           *   T1 模式 0（STC8 里是 16 位自动重装，不是经典 8051 的 13 位！）
+  11           * ========================================================================== */
+  12          
+  13          #define DELAY_1MS_CNT      (((FOSC_HZ / 12UL) + 500UL) / 1000UL)     /* = 922 */
+  14          #define DELAY_1MS_RELOAD   (65536UL - DELAY_1MS_CNT)
+  15          
+  16          void delay_init(void)
+  17          {
+  18   1          TMOD &= 0x0F;                     /* T1: GATE=0, C/T=0, M1M0=00 → 16 位自动重装 */
+  19   1          AUXR &= 0x3F;                     /* T0x12=0, T1x12=0 → T0/T1 都走 12T
+  20   1                                             * （千万别写成 0xBF，那清的是 T0x12/T1x12 之外的位�
+             -�）*/
+  21   1          TH1 = (uint8_t)(DELAY_1MS_RELOAD >> 8);
+  22   1          TL1 = (uint8_t)(DELAY_1MS_RELOAD);
+  23   1          TF1 = 0;
+  24   1          TR1 = 0;
+  25   1      }
+  26          
+  27          void delay_ms(uint16_t ms)
+  28          {
+  29   1          while (ms--)
+  30   1          {
+  31   2              TF1 = 0;
+  32   2              TR1 = 1;
+  33   2              while (!TF1)
+  34   2              {
+  35   3              }
+  36   2              TR1 = 0;
+  37   2          }
+  38   1      }
+  39          
+  40          void delay_us(uint8_t us)
+  41          {
+  42   1          while (us--)
+  43   1          {
+  44   2              _nop_(); _nop_(); _nop_(); _nop_();
+  45   2              _nop_(); _nop_(); _nop_(); _nop_();
+  46   2          }
+  47   1      }
+
+
+MODULE INFORMATION:   STATIC OVERLAYABLE
+   CODE SIZE        =     56    ----
+   CONSTANT SIZE    =   ----    ----
+C51 COMPILER V9.59.0.0   DELAY                                                             12/10/2026 00:09:28 PAGE 2   
+
+   XDATA SIZE       =   ----    ----
+   PDATA SIZE       =   ----    ----
+   DATA SIZE        =   ----    ----
+   IDATA SIZE       =   ----    ----
+   BIT SIZE         =   ----    ----
+END OF MODULE INFORMATION.
+
+
+C51 COMPILATION COMPLETE.  0 WARNING(S),  0 ERROR(S)

@@ -1,0 +1,59 @@
+C51 COMPILER V9.59.0.0   PCF8574                                                           12/10/2026 00:09:28 PAGE 1   
+
+
+C51 COMPILER V9.59.0.0, COMPILATION OF MODULE PCF8574
+OBJECT MODULE PLACED IN .\Objects\pcf8574.obj
+COMPILER INVOKED BY: D:\Keil_v5\C51\BIN\C51.EXE hardware\pcf8574.c OPTIMIZE(8,SPEED) BROWSE INCDIR(.\;.\hardware) DEBUG 
+                    -OBJECTEXTEND PRINT(.\Listings\pcf8574.lst) TABS(2) OBJECT(.\Objects\pcf8574.obj)
+
+line level    source
+
+   1          #include "board.h"
+   2          #include "pcf8574.h"
+   3          #include "i2c_hw.h"
+   4          
+   5          /* pcf8574.c — 只做三件事：一次写、一次读、（可选）低位回读校验。
+   6           * PCF8574 没有寄存器地址阶段：写就是 START+地址+1 字节+STOP；读就是 START+地址R+�
+             -� 1 字节。 */
+   7          
+   8          bit pcf_write(uint8_t v)
+   9          {
+  10   1          return i2c_write(PCF8574_ADDR7, &v, 1);
+  11   1      }
+  12          
+  13          bit pcf_read(uint8_t *v)
+  14          {
+  15   1          return i2c_read(PCF8574_ADDR7, v, 1);
+  16   1      }
+  17          
+  18          bit pcf_verify_low(uint8_t v)
+  19          {
+  20   1          uint8_t back;
+  21   1          uint8_t low;
+  22   1      
+  23   1          if (!pcf_read(&back))
+  24   1          {
+  25   2              return 0;
+  26   2          }
+  27   1          low = (uint8_t)(~v);                        /* v 里为 0 的位 = 被强驱动为低 */
+  28   1          return (bit)((back & low) == 0);
+  29   1      }
+  30          
+  31          bit pcf_init(void)
+  32          {
+  33   1          return pcf_write(0x00);                     /* 全断开 */
+  34   1      }
+
+
+MODULE INFORMATION:   STATIC OVERLAYABLE
+   CODE SIZE        =     55    ----
+   CONSTANT SIZE    =   ----    ----
+   XDATA SIZE       =   ----    ----
+   PDATA SIZE       =   ----    ----
+   DATA SIZE        =   ----       3
+   IDATA SIZE       =   ----    ----
+   BIT SIZE         =   ----    ----
+END OF MODULE INFORMATION.
+
+
+C51 COMPILATION COMPLETE.  0 WARNING(S),  0 ERROR(S)

@@ -1,0 +1,173 @@
+C51 COMPILER V9.59.0.0   IR_NEC                                                            12/10/2026 00:09:28 PAGE 1   
+
+
+C51 COMPILER V9.59.0.0, COMPILATION OF MODULE IR_NEC
+OBJECT MODULE PLACED IN .\Objects\ir_nec.obj
+COMPILER INVOKED BY: D:\Keil_v5\C51\BIN\C51.EXE ir_nec.c OPTIMIZE(8,SPEED) BROWSE INCDIR(.\;.\hardware) DEBUG OBJECTEXTE
+                    -ND PRINT(.\Listings\ir_nec.lst) TABS(2) OBJECT(.\Objects\ir_nec.obj)
+
+line level    source
+
+   1          #include "ir_nec.h"
+   2          
+   3          /* ============================================================================
+   4           * ir_nec.c — NEC 协议解码（下降沿间隔法）
+   5           *
+   6           * T0 走 12T：1 tick = 12 / 11059200 = 1.0850694us
+   7           *   NEC 引导码  9ms 低 + 4.5ms 高 = 13.5ms  → 12442 tick  → 窗口 11000..14000
+   8           *   位 1        0.56ms 低 + 1.69ms 高       →  2074 tick  → 窗口  1550..2800
+   9           *   位 0        0.56ms 低 + 0.56ms 高       →  1032 tick  → 窗口   700..1450
+  10           *   重复码      9ms 低 + 2.25ms 高 = 11.25ms → 10366 tick  → 落在三个窗口之外，当无�
+             -�丢弃
+  11           * ========================================================================== */
+  12          
+  13          #define IR_LEAD_MIN     11000U
+  14          #define IR_LEAD_MAX     14000U
+  15          #define IR_ONE_MIN       1550U
+  16          #define IR_ONE_MAX       2800U
+  17          #define IR_ZERO_MIN       700U
+  18          #define IR_ZERO_MAX      1450U
+  19          
+  20          #define IR_STATE_IDLE   0       /* 等引导码 */
+  21          #define IR_STATE_DATA   1       /* 收 32 个数据位 */
+  22          
+  23          uint8_t ir_raw[4];
+  24          
+  25          static uint8_t  s_state;
+  26          static uint8_t  s_bit;          /* 已收位数 0..32 */
+  27          static uint8_t  s_key;          /* 解码出的键值 */
+  28          static uint8_t  s_new;          /* 有新键未取走 */
+  29          static uint16_t s_last;         /* 上一次下降沿的 T0 值 */
+  30          
+  31          void ir_init(void)
+  32          {
+  33   1          TMOD = (uint8_t)((TMOD & 0xF0) | 0x01);   /* T0：16 位定时器，不重装 */
+  34   1          AUXR &= (uint8_t)~0x80;                   /* T0x12=0 → 12T */
+  35   1          TH0  = 0;
+  36   1          TL0  = 0;
+  37   1          TF0  = 0;
+  38   1          TR0  = 1;                                 /* 自由计数 */
+  39   1      
+  40   1          PIN_IR = 1;                               /* 准双向 + 弱上拉，1838B 拉低 */
+  41   1      
+  42   1          s_state = IR_STATE_IDLE;
+  43   1          s_bit   = 0;
+  44   1          s_new   = 0;
+  45   1          s_last  = 0;
+  46   1          ir_raw[0] = 0;
+  47   1          ir_raw[1] = 0;
+  48   1          ir_raw[2] = 0;
+  49   1          ir_raw[3] = 0;
+  50   1      
+  51   1          INTCLKO |= 0x10;                          /* EX2（INTCLKO.4）使能 INT2，下降沿 */
+  52   1          EA = 1;
+  53   1      }
+C51 COMPILER V9.59.0.0   IR_NEC                                                            12/10/2026 00:09:28 PAGE 2   
+
+  54          
+  55          /* INT2 中断服务：只做“量间隔 + 推进状态机”，不做任何阻塞动作。
+  56           * using 1：本 ISR 用寄存器组 1，不会覆盖主程序在组 0 里的寄存器。 */
+  57          void ir_isr(void) interrupt 10 using 1
+  58          {
+  59   1          uint8_t  h;
+  60   1          uint8_t  l;
+  61   1          uint8_t  ovf;
+  62   1          uint8_t  mask;
+  63   1          uint16_t now;
+  64   1          uint16_t d;
+  65   1      
+  66   1          /* 安全读 T0：TH0 → TL0 → 再确认 TH0，两次不同说明低字节期间跨了 0 */
+  67   1          h = TH0;
+  68   1          l = TL0;
+  69   1          if (TH0 != h)
+  70   1          {
+  71   2              h = TH0;
+  72   2              l = TL0;
+  73   2          }
+  74   1          now = (uint16_t)(((uint16_t)h << 8) | l);
+  75   1      
+  76   1          d = (uint16_t)(now - s_last);
+  77   1          s_last = now;
+  78   1      
+  79   1          ovf = TF0;
+  80   1          TF0 = 0;
+  81   1      
+  82   1          if (ovf)                       /* 间隔 > 71ms：上一帧早就结束了 */
+  83   1          {
+  84   2              s_state = IR_STATE_IDLE;
+  85   2              return;
+  86   2          }
+  87   1      
+  88   1          if (d >= IR_LEAD_MIN && d <= IR_LEAD_MAX)
+  89   1          {
+  90   2              ir_raw[0] = 0;
+  91   2              ir_raw[1] = 0;
+  92   2              ir_raw[2] = 0;
+  93   2              ir_raw[3] = 0;
+  94   2              s_bit   = 0;
+  95   2              s_state = IR_STATE_DATA;
+  96   2              return;
+  97   2          }
+  98   1      
+  99   1          if (s_state != IR_STATE_DATA)
+ 100   1          {
+ 101   2              return;                    /* 重复码/噪声：没收到引导码之前一律不理 */
+ 102   2          }
+ 103   1      
+ 104   1          mask = (uint8_t)(0x80U >> (s_bit & 0x07));      /* 与旧工程一致：MSB 先 */
+ 105   1          if (d >= IR_ONE_MIN && d <= IR_ONE_MAX)
+ 106   1          {
+ 107   2              ir_raw[s_bit >> 3] |= mask;
+ 108   2          }
+ 109   1          else if (d >= IR_ZERO_MIN && d <= IR_ZERO_MAX)
+ 110   1          {
+ 111   2              ir_raw[s_bit >> 3] &= (uint8_t)~mask;
+ 112   2          }
+ 113   1          else
+ 114   1          {
+ 115   2              s_state = IR_STATE_IDLE;   /* 坏脉冲或重复码：整帧作废，等下一个引导码 */
+C51 COMPILER V9.59.0.0   IR_NEC                                                            12/10/2026 00:09:28 PAGE 3   
+
+ 116   2              return;
+ 117   2          }
+ 118   1      
+ 119   1          s_bit++;
+ 120   1          if (s_bit >= 32U)
+ 121   1          {
+ 122   2              s_state = IR_STATE_IDLE;
+ 123   2              /* 地址与地址反码、数据与数据反码都必须互补，否则当干扰丢弃 */
+ 124   2              if ((uint8_t)(ir_raw[0] ^ ir_raw[1]) == 0xFFU &&
+ 125   2                  (uint8_t)(ir_raw[2] ^ ir_raw[3]) == 0xFFU)
+ 126   2              {
+ 127   3                  s_key = ir_raw[2];
+ 128   3                  s_new = 1;
+ 129   3              }
+ 130   2          }
+ 131   1      }
+ 132          
+ 133          bit ir_read_key(uint8_t *key)
+ 134          {
+ 135   1          if (!s_new)
+ 136   1          {
+ 137   2              return 0;
+ 138   2          }
+ 139   1          EA = 0;                        /* 只在取走时短暂临界，避免读到半个状态 */
+ 140   1          *key = s_key;
+ 141   1          s_new = 0;
+ 142   1          EA = 1;
+ 143   1          return 1;
+ 144   1      }
+
+
+MODULE INFORMATION:   STATIC OVERLAYABLE
+   CODE SIZE        =    291    ----
+   CONSTANT SIZE    =   ----    ----
+   XDATA SIZE       =   ----    ----
+   PDATA SIZE       =   ----    ----
+   DATA SIZE        =     10    ----
+   IDATA SIZE       =   ----    ----
+   BIT SIZE         =   ----    ----
+END OF MODULE INFORMATION.
+
+
+C51 COMPILATION COMPLETE.  0 WARNING(S),  0 ERROR(S)

@@ -1,0 +1,187 @@
+C51 COMPILER V9.59.0.0   MAIN                                                              12/10/2026 00:09:27 PAGE 1   
+
+
+C51 COMPILER V9.59.0.0, COMPILATION OF MODULE MAIN
+OBJECT MODULE PLACED IN .\Objects\main.obj
+COMPILER INVOKED BY: D:\Keil_v5\C51\BIN\C51.EXE main.c OPTIMIZE(8,SPEED) BROWSE INCDIR(.\;.\hardware) DEBUG OBJECTEXTEND
+                    - PRINT(.\Listings\main.lst) TABS(2) OBJECT(.\Objects\main.obj)
+
+line level    source
+
+   1          #include "board.h"
+   2          #include "delay.h"
+   3          #include "i2c_hw.h"
+   4          #include "ir_nec.h"
+   5          #include "pcf8574.h"
+   6          #include "relay.h"
+   7          #include "uart.h"
+   8          
+   9          /* ============================================================================
+  10           * main.c — 4 路红外遥控高压隔离继电器板
+  11           *
+  12           * 上电顺序（顺序本身是设计的一部分）：
+  13           *   1. board_init()  : 放开 P5.4、定死引脚/复用、关看门狗
+  14           *   2. delay_init()  : T1 做 1ms 基准
+  15           *   3. i2c_init()    : 总线恢复 + 硬件 I2C 使能
+  16           *   4. relay_init()  : **立刻**把 PCF8574 写成 0x00，4 路继电器全断开
+  17           *   5. 串口 + 红外初始化，最后（可选）逐路自检
+  18           * ========================================================================== */
+  19          
+  20          /* 上电是否做继电器逐路自检（会真的吸合/断开 4 路，约 3.6 秒）。
+  21           * 开关在 board.h 的 CFG_RELAY_SELF_TEST —— 默认 0（已关闭）。*/
+  22          
+  23          /* ---------------------------------------------------------------- 键值映射 ---
+  24           * 与旧工程 51_high_voltage_isolator 实测到的遥控器码值完全一致
+  25           * （[DBG] 00 FF 30 CF 这类日志里的第 3 字节）：
+  26           *
+  27           *   0x30 → CH1 翻转     0x18 → CH2 翻转
+  28           *   0x7A → CH3 翻转     0x10 → CH4 翻转
+  29           *   0x90 / 0xA8 → 流水灯“开”：先全断，再一路一路吸合
+  30           *   0x02 / 0xC2 → 流水灯“关”：先全吸合，再一路一路断开
+  31           *   0x22 → 4 路整体翻转
+  32           * -------------------------------------------------------------------------- */
+  33          static void on_key(uint8_t key)
+  34          {
+  35   1          switch (key)
+  36   1          {
+  37   2          case 0x30U:
+  38   2              relay_toggle(1);
+  39   2              LOG_CRLF("CH1 toggle");
+  40   2              break;
+  41   2          case 0x18U:
+  42   2              relay_toggle(2);
+  43   2              LOG_CRLF("CH2 toggle");
+  44   2              break;
+  45   2          case 0x7AU:
+  46   2              relay_toggle(3);
+  47   2              LOG_CRLF("CH3 toggle");
+  48   2              break;
+  49   2          case 0x10U:
+  50   2              relay_toggle(4);
+  51   2              LOG_CRLF("CH4 toggle");
+  52   2              break;
+  53   2          case 0x90U:
+  54   2          case 0xA8U:
+C51 COMPILER V9.59.0.0   MAIN                                                              12/10/2026 00:09:27 PAGE 2   
+
+  55   2              LOG_CRLF("running light ON");
+  56   2              relay_run_light_on();
+  57   2              break;
+  58   2          case 0x02U:
+  59   2          case 0xC2U:
+  60   2              LOG_CRLF("running light OFF");
+  61   2              relay_run_light_off();
+  62   2              break;
+  63   2          case 0x22U:
+  64   2              relay_toggle_all();
+  65   2              LOG_CRLF("toggle all");
+  66   2              break;
+  67   2          default:
+  68   2              LOG_CRLF("unknown key");
+  69   2              break;
+  70   2          }
+  71   1      }
+  72          
+  73          void main(void)
+  74          {
+  75   1          uint8_t key;
+  76   1          uint8_t bus;
+  77   1          bit present;
+  78   1          bit ok;
+  79   1      
+  80   1          board_init();
+  81   1          delay_init();
+  82   1          i2c_init();
+  83   1      
+  84   1          /* ---- 第一优先：让 4 路继电器处于断开状态 ---- */
+  85   1          present = i2c_probe(PCF8574_ADDR7);     /* 只探 ACK，不会改变输出 */
+  86   1          ok = relay_init();
+  87   1          bus = i2c_bus_levels();
+  88   1      
+  89   1          /* 空闲时 SCL/SDA 必须都是高（0x03）。不是的话整条链路不可信，
+  90   1           * 后面既不打流水灯自检，也不在按键时反复写一个没接好的总线。 */
+  91   1          if (bus != 0x03U || !present)
+  92   1          {
+  93   2              ok = 0;
+  94   2          }
+  95   1      
+  96   1          /* ---- 之后才是调试输出 ---- */
+  97   1          LOG_INIT();
+  98   1          LOG_EOL();
+  99   1          LOG_CRLF("HVI-4CH  STC8G1K08A-36I-SOP8 + PCF8574 @0x20");
+ 100   1      
+ 101   1          LOG_S("pcf8574 ");
+ 102   1          LOG_CRLF(present ? "ACK" : "NACK");
+ 103   1      
+ 104   1          LOG_S("bus level=0x");
+ 105   1          LOG_HEX(bus);
+ 106   1          LOG_S(" i2c_err=");
+ 107   1          LOG_HEX(i2c_err);
+ 108   1          LOG_EOL();
+ 109   1      
+ 110   1          if (ok)
+ 111   1          {
+ 112   2              LOG_CRLF("relay expander OK, all channels OFF");
+ 113   2          }
+ 114   1          else
+ 115   1          {
+ 116   2              LOG_CRLF("relay expander FAULT (check SCL/SDA pull-ups & A2A1A0)");
+C51 COMPILER V9.59.0.0   MAIN                                                              12/10/2026 00:09:27 PAGE 3   
+
+ 117   2          }
+ 118   1      
+ 119   1          ir_init();
+ 120   1          LOG_CRLF("IR ready (INT2/P5.4)");
+ 121   1      
+ 122   1      #if CFG_RELAY_SELF_TEST
+                  if (ok)
+                  {
+                      LOG_CRLF("self test start");
+                      relay_self_check();
+                      LOG_S("self test done, state=0x");
+                      LOG_HEX(relay_state());
+                      LOG_EOL();
+                  }
+              #endif
+ 132   1      
+ 133   1          while (1)
+ 134   1          {
+ 135   2              relay_poll();
+ 136   2      
+ 137   2              if (ir_read_key(&key))
+ 138   2              {
+ 139   3                  LOG_S("IR ");
+ 140   3                  LOG_HEX(ir_raw[0]);
+ 141   3                  LOG_S(" ");
+ 142   3                  LOG_HEX(ir_raw[1]);
+ 143   3                  LOG_S(" ");
+ 144   3                  LOG_HEX(ir_raw[2]);
+ 145   3                  LOG_S(" ");
+ 146   3                  LOG_HEX(ir_raw[3]);
+ 147   3                  LOG_S("  key=0x");
+ 148   3                  LOG_HEX(key);
+ 149   3                  LOG_EOL();
+ 150   3      
+ 151   3                  on_key(key);
+ 152   3      
+ 153   3                  relay_poll();              /* 立刻生效，不等下一轮 */
+ 154   3                  LOG_S("state=0x");
+ 155   3                  LOG_HEX(relay_state());
+ 156   3                  LOG_EOL();
+ 157   3              }
+ 158   2          }
+ 159   1      }
+
+
+MODULE INFORMATION:   STATIC OVERLAYABLE
+   CODE SIZE        =    409    ----
+   CONSTANT SIZE    =    327    ----
+   XDATA SIZE       =   ----    ----
+   PDATA SIZE       =   ----    ----
+   DATA SIZE        =   ----       2
+   IDATA SIZE       =   ----    ----
+   BIT SIZE         =   ----       2
+END OF MODULE INFORMATION.
+
+
+C51 COMPILATION COMPLETE.  0 WARNING(S),  0 ERROR(S)

@@ -1,0 +1,10 @@
+".\Objects\main.obj",
+".\Objects\relay.obj",
+".\Objects\ir_nec.obj",
+".\Objects\board.obj",
+".\Objects\delay.obj",
+".\Objects\uart.obj",
+".\Objects\i2c_hw.obj",
+".\Objects\pcf8574.obj" 
+TO ".\Objects\hvi" 
+PRINT(".\Listings\hvi.m51") RAMSIZE(256) 
