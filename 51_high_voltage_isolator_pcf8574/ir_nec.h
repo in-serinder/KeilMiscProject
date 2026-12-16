@@ -31,4 +31,22 @@ void ir_init(void);
 /* 取一个已解码的按键码：1=有新键（读走并清除），0=没有 */
 bit ir_read_key(uint8_t *key);
 
+/* ----------------------------------------------------------------------------
+ * 原始边沿调试（CFG_IR_DEBUG=1 时有效）
+ *   每段红外（一次按键 = 一帧）的下降沿间隔会被记进 ir_dbg_buf[]，
+ *   数值 = (间隔 tick 数) >> 7，单位 128 tick：
+ *       @22.1184MHz  1 tick = 0.5425us → 1 单位 ≈ 69.4us
+ *                    引导 13.5ms ≈ 194，位1 2.25ms ≈ 32，位0 1.12ms ≈ 16
+ *   一段结束后 ir_dbg_cnt > 0，主循环打印完调 ir_dbg_release() 放行下一段。
+ * -------------------------------------------------------------------------- */
+#if CFG_IR_DEBUG
+#define IR_DBG_MAX      40
+extern uint8_t  ir_dbg_buf[IR_DBG_MAX];
+extern uint8_t  ir_dbg_cnt;         /* 本段边沿个数 */
+extern uint8_t  ir_dbg_done;        /* 1 = 本段录完，可以打印 */
+extern uint16_t ir_edge_cnt;        /* 开机以来 INT2 触发次数（含未成帧的） */
+extern uint16_t ir_key_cnt;         /* 成功解出的键数 */
+void ir_dbg_release(void);          /* 打印完调一次，放行下一段 */
+#endif
+
 #endif /* __IR_NEC_H__ */

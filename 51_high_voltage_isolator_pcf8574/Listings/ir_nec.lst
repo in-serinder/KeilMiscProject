@@ -1,4 +1,4 @@
-C51 COMPILER V9.59.0.0   IR_NEC                                                            12/10/2026 00:09:28 PAGE 1   
+C51 COMPILER V9.59.0.0   IR_NEC                                                            12/15/2026 14:47:16 PAGE 1   
 
 
 C51 COMPILER V9.59.0.0, COMPILATION OF MODULE IR_NEC
@@ -13,158 +13,263 @@ line level    source
    3          /* ============================================================================
    4           * ir_nec.c — NEC 协议解码（下降沿间隔法）
    5           *
-   6           * T0 走 12T：1 tick = 12 / 11059200 = 1.0850694us
-   7           *   NEC 引导码  9ms 低 + 4.5ms 高 = 13.5ms  → 12442 tick  → 窗口 11000..14000
-   8           *   位 1        0.56ms 低 + 1.69ms 高       →  2074 tick  → 窗口  1550..2800
-   9           *   位 0        0.56ms 低 + 0.56ms 高       →  1032 tick  → 窗口   700..1450
-  10           *   重复码      9ms 低 + 2.25ms 高 = 11.25ms → 10366 tick  → 落在三个窗口之外，当无�
-             -�丢弃
-  11           * ========================================================================== */
-  12          
-  13          #define IR_LEAD_MIN     11000U
-  14          #define IR_LEAD_MAX     14000U
-  15          #define IR_ONE_MIN       1550U
-  16          #define IR_ONE_MAX       2800U
-  17          #define IR_ZERO_MIN       700U
-  18          #define IR_ZERO_MAX      1450U
-  19          
-  20          #define IR_STATE_IDLE   0       /* 等引导码 */
-  21          #define IR_STATE_DATA   1       /* 收 32 个数据位 */
-  22          
-  23          uint8_t ir_raw[4];
-  24          
-  25          static uint8_t  s_state;
-  26          static uint8_t  s_bit;          /* 已收位数 0..32 */
-  27          static uint8_t  s_key;          /* 解码出的键值 */
-  28          static uint8_t  s_new;          /* 有新键未取走 */
-  29          static uint16_t s_last;         /* 上一次下降沿的 T0 值 */
-  30          
-  31          void ir_init(void)
-  32          {
-  33   1          TMOD = (uint8_t)((TMOD & 0xF0) | 0x01);   /* T0：16 位定时器，不重装 */
-  34   1          AUXR &= (uint8_t)~0x80;                   /* T0x12=0 → 12T */
-  35   1          TH0  = 0;
-  36   1          TL0  = 0;
-  37   1          TF0  = 0;
-  38   1          TR0  = 1;                                 /* 自由计数 */
-  39   1      
-  40   1          PIN_IR = 1;                               /* 准双向 + 弱上拉，1838B 拉低 */
-  41   1      
-  42   1          s_state = IR_STATE_IDLE;
-  43   1          s_bit   = 0;
-  44   1          s_new   = 0;
-  45   1          s_last  = 0;
-  46   1          ir_raw[0] = 0;
-  47   1          ir_raw[1] = 0;
-  48   1          ir_raw[2] = 0;
-  49   1          ir_raw[3] = 0;
-  50   1      
-  51   1          INTCLKO |= 0x10;                          /* EX2（INTCLKO.4）使能 INT2，下降沿 */
-  52   1          EA = 1;
-  53   1      }
-C51 COMPILER V9.59.0.0   IR_NEC                                                            12/10/2026 00:09:28 PAGE 2   
+   6           * T0 走 12T：1 tick = 12 / FOSC，1ms = FOSC/12000 tick
+   7           *   22.1184MHz → 1843 tick/ms      11.0592MHz → 921 tick/ms
+   8           *   NEC 引导码  9ms 低 + 4.5ms 高 = 13.5ms
+   9           *   位 1        0.56ms 低 + 1.69ms 高        = 2.25ms
+  10           *   位 0        0.56ms 低 + 0.56ms 高        = 1.12ms
+  11           *   重复码      9ms 低 + 2.25ms 高           = 11.25ms → 落在窗口之外，当无效丢弃
+  12           *
+  13           * ★ 窗口用“毫秒”定义、由 FOSC_HZ 自动换算成 tick —— 换主频（22.1184 ↔ 11.05
+             -92）
+  14           *   只改 board.h 的 FOSC_HZ，这里不用动；两种主频下实测窗口覆盖率一致。
+  15           *   窗口上下界（ms）：引导 11.9~15.2，位1 1.70~3.05，位0 0.70~1.50。
+  16           *
+  17           * ★★ 为什么必须有 T0 溢出中断（ET0=1）来扩展时间轴：
+  18           *    T0 是 16 位自由计数器，每 65536 tick（35.57ms @22.1184MHz）就回绕一次，
+  19           *    这是计数器自身的绝对相位，**跟两次下降沿隔了多久毫无关系**。
+  20           *    - 不能把“读到的 TF0=1”当成长间隔（两次沿可能只隔 0.5ms 正好跨在回绕点�
+             -��）；
+  21           *    - 也不能把“溢出次数增加了”当成长间隔（同上，回绕发生时实际间隔可�
+             -�只有 1ms）。
+  22           *    正确做法：把时间戳扩成 32 位 = 溢出次数*65536 + T0，用**两个 32 位时间戳之�
+             -��**
+  23           *    才是真正经过的 tick 数；只有这个差值 ≥ IR_GAP_TICKS(20ms) 才算帧间空闲。
+  24           *    之前两种错法都会让一帧 NEC（~67.5ms）被凭空切成好几段、丢位、永远凑不�
+             -� 32 位。
+  25           * ========================================================================== */
+  26          
+  27          #define IR_TPM          (FOSC_HZ / 12000UL)             /* tick / ms */
+  28          #define IR_TICKS_US(us) ((uint16_t)(((unsigned long)IR_TPM * (unsigned long)(us)) / 1000UL))
+  29          
+  30          #define IR_LEAD_MIN     IR_TICKS_US(11900U)
+  31          #define IR_LEAD_MAX     IR_TICKS_US(15200U)
+  32          #define IR_ONE_MIN      IR_TICKS_US(1700U)
+  33          #define IR_ONE_MAX      IR_TICKS_US(3050U)
+  34          #define IR_ZERO_MIN     IR_TICKS_US(700U)
+  35          #define IR_ZERO_MAX     IR_TICKS_US(1500U)
+  36          
+  37          /* 帧间空闲判定：≥20ms。大于引导窗口上限(15.2ms)，小于 NEC 帧间隔(~40ms)。
+  38           * 按住不放时每 108ms 一个重复码，靠它把上一段收尾。 */
+  39          #define IR_GAP_TICKS    IR_TICKS_US(20000U)
+  40          
+  41          #define IR_STATE_IDLE   0       /* 等引导码 */
+  42          #define IR_STATE_DATA   1       /* 收 32 个数据位 */
+  43          
+  44          uint8_t ir_raw[4];
+  45          
+  46          static uint8_t  s_state;
+  47          static uint8_t  s_bit;          /* 已收位数 0..32 */
+  48          static uint8_t  s_key;          /* 解码出的键值 */
+  49          static uint8_t  s_new;          /* 有新键未取走 */
+C51 COMPILER V9.59.0.0   IR_NEC                                                            12/15/2026 14:47:16 PAGE 2   
 
-  54          
-  55          /* INT2 中断服务：只做“量间隔 + 推进状态机”，不做任何阻塞动作。
-  56           * using 1：本 ISR 用寄存器组 1，不会覆盖主程序在组 0 里的寄存器。 */
-  57          void ir_isr(void) interrupt 10 using 1
-  58          {
-  59   1          uint8_t  h;
-  60   1          uint8_t  l;
-  61   1          uint8_t  ovf;
-  62   1          uint8_t  mask;
-  63   1          uint16_t now;
-  64   1          uint16_t d;
-  65   1      
-  66   1          /* 安全读 T0：TH0 → TL0 → 再确认 TH0，两次不同说明低字节期间跨了 0 */
-  67   1          h = TH0;
-  68   1          l = TL0;
-  69   1          if (TH0 != h)
-  70   1          {
-  71   2              h = TH0;
-  72   2              l = TL0;
-  73   2          }
-  74   1          now = (uint16_t)(((uint16_t)h << 8) | l);
-  75   1      
-  76   1          d = (uint16_t)(now - s_last);
-  77   1          s_last = now;
-  78   1      
-  79   1          ovf = TF0;
-  80   1          TF0 = 0;
-  81   1      
-  82   1          if (ovf)                       /* 间隔 > 71ms：上一帧早就结束了 */
-  83   1          {
-  84   2              s_state = IR_STATE_IDLE;
-  85   2              return;
-  86   2          }
+  50          static uint16_t s_last;         /* 上一次下降沿的 T0 低 16 位 */
+  51          static uint16_t s_last_wrap;    /* 上一次下降沿时的 T0 溢出次数 */
+  52          static uint16_t s_t0_wrap;      /* T0 溢出次数（T0 中断累加）→ 32 位时间轴的高 16 位 */
+  53          
+  54          /* T0 溢出中断：只做累加（TF0 进中断时硬件自动清零；delay_ms 只读 T0 不碰 TF0） 
+             -*/
+  55          void t0_ovf_isr(void) interrupt 1
+  56          {
+  57   1          s_t0_wrap++;
+  58   1      }
+  59          
+  60          #if CFG_IR_DEBUG
+  61          /* ---- 原始边沿记录：调试用，一眼看出“有没有信号 / 信号长什么样” ---- */
+  62          #define IR_DBG_SCALE(x)   ((uint8_t)(((x) >> 7) > 255UL ? 255U : ((x) >> 7)))
+  63          
+  64          uint8_t  ir_dbg_buf[IR_DBG_MAX];
+  65          uint8_t  ir_dbg_cnt;            /* 已录到的边沿数（录制中也会变） */
+  66          uint8_t  ir_dbg_done;           /* 1 = 一段已录完，可打印 */
+  67          uint16_t ir_edge_cnt;           /* 开机以来 INT2 触发次数 */
+  68          uint16_t ir_key_cnt;            /* 成功解出的键数 */
+  69          static uint8_t s_dbg_cap = 1;   /* 1=正在录；0=这一段已录完，等主循环取走 */
+  70          
+  71          void ir_dbg_release(void)
+  72          {
+  73   1          ir_dbg_done = 0;
+  74   1          ir_dbg_cnt  = 0;
+  75   1          s_dbg_cap   = 1;
+  76   1      }
+  77          #endif
+  78          
+  79          void ir_init(void)
+  80          {
+  81   1          TMOD = (uint8_t)((TMOD & 0xF0) | 0x01);   /* T0：16 位定时器，不重装 */
+  82   1          AUXR &= (uint8_t)~0x80;                   /* T0x12=0 → 12T */
+  83   1          TH0  = 0;
+  84   1          TL0  = 0;
+  85   1          TF0  = 0;
+  86   1          TR0  = 1;                                 /* 自由计数 */
   87   1      
-  88   1          if (d >= IR_LEAD_MIN && d <= IR_LEAD_MAX)
-  89   1          {
-  90   2              ir_raw[0] = 0;
-  91   2              ir_raw[1] = 0;
-  92   2              ir_raw[2] = 0;
-  93   2              ir_raw[3] = 0;
-  94   2              s_bit   = 0;
-  95   2              s_state = IR_STATE_DATA;
-  96   2              return;
-  97   2          }
-  98   1      
-  99   1          if (s_state != IR_STATE_DATA)
- 100   1          {
- 101   2              return;                    /* 重复码/噪声：没收到引导码之前一律不理 */
- 102   2          }
- 103   1      
- 104   1          mask = (uint8_t)(0x80U >> (s_bit & 0x07));      /* 与旧工程一致：MSB 先 */
- 105   1          if (d >= IR_ONE_MIN && d <= IR_ONE_MAX)
- 106   1          {
- 107   2              ir_raw[s_bit >> 3] |= mask;
- 108   2          }
- 109   1          else if (d >= IR_ZERO_MIN && d <= IR_ZERO_MAX)
- 110   1          {
- 111   2              ir_raw[s_bit >> 3] &= (uint8_t)~mask;
- 112   2          }
- 113   1          else
- 114   1          {
- 115   2              s_state = IR_STATE_IDLE;   /* 坏脉冲或重复码：整帧作废，等下一个引导码 */
-C51 COMPILER V9.59.0.0   IR_NEC                                                            12/10/2026 00:09:28 PAGE 3   
+  88   1          PIN_IR = 1;                               /* 准双向 + 弱上拉，1838B 拉低 */
+  89   1      
+  90   1          s_state = IR_STATE_IDLE;
+  91   1          s_bit   = 0;
+  92   1          s_new   = 0;
+  93   1          s_last  = 0;
+  94   1          s_last_wrap = 0;
+  95   1          s_t0_wrap = 0;
+  96   1          ir_raw[0] = 0;
+  97   1          ir_raw[1] = 0;
+  98   1          ir_raw[2] = 0;
+  99   1          ir_raw[3] = 0;
+ 100   1      
+ 101   1          ET0 = 1;                                  /* T0 溢出中断：扩展时间轴高位 */
+ 102   1          INTCLKO |= 0x10;                          /* EX2（INTCLKO.4）使能 INT2，下降沿 */
+ 103   1          EA = 1;
+ 104   1      }
+ 105          
+ 106          /* INT2 中断服务：只做“量间隔 + 推进状态机”，不做任何阻塞动作。
+ 107           * using 1：本 ISR 用寄存器组 1，不会覆盖主程序在组 0 里的寄存器。 */
+ 108          void ir_isr(void) interrupt 10 using 1
+ 109          {
+ 110   1          uint8_t  h;
+C51 COMPILER V9.59.0.0   IR_NEC                                                            12/15/2026 14:47:16 PAGE 3   
 
- 116   2              return;
- 117   2          }
+ 111   1          uint8_t  l;
+ 112   1          uint8_t  mask;
+ 113   1          uint16_t now;
+ 114   1          uint16_t w;
+ 115   1          uint32_t t_now;
+ 116   1          uint32_t t_last;
+ 117   1          uint32_t d;
  118   1      
- 119   1          s_bit++;
- 120   1          if (s_bit >= 32U)
- 121   1          {
- 122   2              s_state = IR_STATE_IDLE;
- 123   2              /* 地址与地址反码、数据与数据反码都必须互补，否则当干扰丢弃 */
- 124   2              if ((uint8_t)(ir_raw[0] ^ ir_raw[1]) == 0xFFU &&
- 125   2                  (uint8_t)(ir_raw[2] ^ ir_raw[3]) == 0xFFU)
- 126   2              {
- 127   3                  s_key = ir_raw[2];
- 128   3                  s_new = 1;
- 129   3              }
- 130   2          }
- 131   1      }
- 132          
- 133          bit ir_read_key(uint8_t *key)
- 134          {
- 135   1          if (!s_new)
- 136   1          {
- 137   2              return 0;
- 138   2          }
- 139   1          EA = 0;                        /* 只在取走时短暂临界，避免读到半个状态 */
- 140   1          *key = s_key;
- 141   1          s_new = 0;
- 142   1          EA = 1;
- 143   1          return 1;
- 144   1      }
+ 119   1          /* 安全读 (T0 溢出次数, TH0, TL0) 快照：
+ 120   1           * 关 ET0 短暂临界；期间若正好溢出（TF0=1），先把这次算上再重读，
+ 121   1           * 保证 w 与 now 是同一时刻的时间戳（T0 不可能在几 us 内溢出两次）。 */
+ 122   1          ET0 = 0;
+ 123   1          if (TF0)
+ 124   1          {
+ 125   2              TF0 = 0;
+ 126   2              s_t0_wrap++;
+ 127   2          }
+ 128   1          h = TH0;
+ 129   1          l = TL0;
+ 130   1          if (TF0 || TH0 != h)
+ 131   1          {
+ 132   2              if (TF0)
+ 133   2              {
+ 134   3                  TF0 = 0;
+ 135   3                  s_t0_wrap++;
+ 136   3              }
+ 137   2              h = TH0;
+ 138   2              l = TL0;
+ 139   2          }
+ 140   1          w = s_t0_wrap;
+ 141   1          ET0 = 1;
+ 142   1      
+ 143   1          now = (uint16_t)(((uint16_t)h << 8) | l);
+ 144   1          t_now  = ((uint32_t)w << 16) + (uint32_t)now;
+ 145   1          t_last = ((uint32_t)s_last_wrap << 16) + (uint32_t)s_last;
+ 146   1          d = t_now - t_last;                    /* 真正的 32 位时间差（tick） */
+ 147   1          s_last = now;
+ 148   1          s_last_wrap = w;
+ 149   1      
+ 150   1          if (d >= (uint32_t)IR_GAP_TICKS)       /* ≥20ms：真正的帧间空闲 */
+ 151   1          {
+ 152   2              s_state = IR_STATE_IDLE;
+ 153   2      #if CFG_IR_DEBUG
+ 154   2              if (ir_dbg_cnt)
+ 155   2              {
+ 156   3                  s_dbg_cap   = 0;       /* 这一段录完了，等主循环打印 */
+ 157   3                  ir_dbg_done = 1;
+ 158   3              }
+ 159   2      #endif
+ 160   2              return;
+ 161   2          }
+ 162   1      
+ 163   1      #if CFG_IR_DEBUG
+ 164   1          ir_edge_cnt++;
+ 165   1          if (!s_dbg_cap)
+ 166   1          {
+ 167   2              /* 上一段还没被主循环取走，新边沿直接丢（只影响调试打印，不影响解�
+             -�） */
+ 168   2          }
+ 169   1          else if (d >= (uint32_t)IR_LEAD_MIN && d <= (uint32_t)IR_LEAD_MAX)
+ 170   1          {
+ 171   2              ir_dbg_cnt = 0;            /* 新的一帧从引导码开始记 */
+C51 COMPILER V9.59.0.0   IR_NEC                                                            12/15/2026 14:47:16 PAGE 4   
+
+ 172   2              ir_dbg_buf[ir_dbg_cnt++] = IR_DBG_SCALE(d);
+ 173   2          }
+ 174   1          else if (ir_dbg_cnt < IR_DBG_MAX)
+ 175   1          {
+ 176   2              ir_dbg_buf[ir_dbg_cnt++] = IR_DBG_SCALE(d);
+ 177   2          }
+ 178   1      #endif
+ 179   1      
+ 180   1          if (d >= (uint32_t)IR_LEAD_MIN && d <= (uint32_t)IR_LEAD_MAX)
+ 181   1          {
+ 182   2              ir_raw[0] = 0;
+ 183   2              ir_raw[1] = 0;
+ 184   2              ir_raw[2] = 0;
+ 185   2              ir_raw[3] = 0;
+ 186   2              s_bit   = 0;
+ 187   2              s_state = IR_STATE_DATA;
+ 188   2              return;
+ 189   2          }
+ 190   1      
+ 191   1          if (s_state != IR_STATE_DATA)
+ 192   1          {
+ 193   2              return;                    /* 重复码/噪声：没收到引导码之前一律不理 */
+ 194   2          }
+ 195   1      
+ 196   1          mask = (uint8_t)(0x80U >> (s_bit & 0x07));      /* 与旧工程一致：MSB 先 */
+ 197   1          if (d >= (uint32_t)IR_ONE_MIN && d <= (uint32_t)IR_ONE_MAX)
+ 198   1          {
+ 199   2              ir_raw[s_bit >> 3] |= mask;
+ 200   2          }
+ 201   1          else if (d >= (uint32_t)IR_ZERO_MIN && d <= (uint32_t)IR_ZERO_MAX)
+ 202   1          {
+ 203   2              ir_raw[s_bit >> 3] &= (uint8_t)~mask;
+ 204   2          }
+ 205   1          else
+ 206   1          {
+ 207   2              s_state = IR_STATE_IDLE;   /* 坏脉冲或重复码：整帧作废，等下一个引导码 */
+ 208   2              return;
+ 209   2          }
+ 210   1      
+ 211   1          s_bit++;
+ 212   1          if (s_bit >= 32U)
+ 213   1          {
+ 214   2              s_state = IR_STATE_IDLE;
+ 215   2              /* 地址与地址反码、数据与数据反码都必须互补，否则当干扰丢弃 */
+ 216   2              if ((uint8_t)(ir_raw[0] ^ ir_raw[1]) == 0xFFU &&
+ 217   2                  (uint8_t)(ir_raw[2] ^ ir_raw[3]) == 0xFFU)
+ 218   2              {
+ 219   3                  s_key = ir_raw[2];
+ 220   3                  s_new = 1;
+ 221   3      #if CFG_IR_DEBUG
+ 222   3                  ir_key_cnt++;
+ 223   3      #endif
+ 224   3              }
+ 225   2          }
+ 226   1      }
+ 227          
+ 228          bit ir_read_key(uint8_t *key)
+ 229          {
+ 230   1          if (!s_new)
+ 231   1          {
+ 232   2              return 0;
+ 233   2          }
+C51 COMPILER V9.59.0.0   IR_NEC                                                            12/15/2026 14:47:16 PAGE 5   
+
+ 234   1          EA = 0;                        /* 只在取走时短暂临界，避免读到半个状态 */
+ 235   1          *key = s_key;
+ 236   1          s_new = 0;
+ 237   1          EA = 1;
+ 238   1          return 1;
+ 239   1      }
 
 
 MODULE INFORMATION:   STATIC OVERLAYABLE
-   CODE SIZE        =    291    ----
+   CODE SIZE        =    737    ----
    CONSTANT SIZE    =   ----    ----
    XDATA SIZE       =   ----    ----
    PDATA SIZE       =   ----    ----
-   DATA SIZE        =     10    ----
+   DATA SIZE        =     61      15
    IDATA SIZE       =   ----    ----
    BIT SIZE         =   ----    ----
 END OF MODULE INFORMATION.

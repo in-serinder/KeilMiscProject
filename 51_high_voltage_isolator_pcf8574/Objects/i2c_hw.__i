@@ -1,0 +1,1 @@
+"hardware\i2c_hw.c" OPTIMIZE (8,SPEED) BROWSE INCDIR(.\;.\hardware) DEBUG OBJECTEXTEND PRINT(.\Listings\i2c_hw.lst) TABS (2) OBJECT(.\Objects\i2c_hw.obj)

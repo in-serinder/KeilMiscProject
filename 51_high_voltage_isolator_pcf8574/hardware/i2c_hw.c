@@ -109,16 +109,30 @@ static bit i2c_stop(void)
     return i2c_wait();
 }
 
-/* 发一个字节：1=收到 ACK，0=NACK 或超时 */
+/* 发一个字节：1=收到 ACK，0=NACK 或超时
+ * ★★ 必须分两条命令：
+ *   0x02 SEND      → 只把 8 位数据移出去，第 9 个 ACK 时钟还没发；
+ *   0x03 RECV_ACK  → 才真正放出第 9 个时钟并采样从机 ACK（MSACKI 在 I2CMSST.1）。
+ * 旧代码省了 0x03 直接读 MSACKI，读到的只是旧值/0 → 永远“像 ACK”，
+ * 实际字节根本没走完（缺第 9 个时钟就 STOP），PCF8574 不会更新输出 →
+ * 继电器影子/串口 state 都在变但继电器完全不动。
+ * 对照参考工程 51_Capsa/firmware/hardware/i2c_hw.c：
+ *   I2C1_SendByte(b); if (I2C1_WaitAck()) ...   （WaitAck 就是 0x03）
+ * 错误码沿用 I2C_ERR_*：超时→I2C_ERR_TIMEOUT（由 i2c_wait 设），NACK→由调用方设 ADDR/DATA。 */
 static bit i2c_send(uint8_t b)
 {
     I2CTXD  = b;
-    I2CMSCR = 0x02;
+    I2CMSCR = 0x02;                 /* SEND：8 位数据 */
     if (!i2c_wait())
     {
         return 0;
     }
-    return (bit)((I2CMSST & 0x02) ? 0 : 1);
+    I2CMSCR = 0x03;                 /* RECV_ACK：第 9 个时钟 + 采样从机 ACK */
+    if (!i2c_wait())
+    {
+        return 0;
+    }
+    return (bit)((I2CMSST & 0x02) ? 0 : 1);   /* MSACKI=1 → NACK */
 }
 
 bit i2c_write(uint8_t addr7, const uint8_t *buf, uint8_t len)

@@ -1,4 +1,4 @@
-C51 COMPILER V9.59.0.0   MAIN                                                              12/10/2026 00:09:27 PAGE 1   
+C51 COMPILER V9.59.0.0   MAIN                                                              12/16/2026 20:44:05 PAGE 1   
 
 
 C51 COMPILER V9.59.0.0, COMPILATION OF MODULE MAIN
@@ -39,102 +39,159 @@ line level    source
   29           *   0x90 / 0xA8 → 流水灯“开”：先全断，再一路一路吸合
   30           *   0x02 / 0xC2 → 流水灯“关”：先全吸合，再一路一路断开
   31           *   0x22 → 4 路整体翻转
-  32           * -------------------------------------------------------------------------- */
-  33          static void on_key(uint8_t key)
-  34          {
-  35   1          switch (key)
-  36   1          {
-  37   2          case 0x30U:
-  38   2              relay_toggle(1);
-  39   2              LOG_CRLF("CH1 toggle");
-  40   2              break;
-  41   2          case 0x18U:
-  42   2              relay_toggle(2);
-  43   2              LOG_CRLF("CH2 toggle");
-  44   2              break;
-  45   2          case 0x7AU:
-  46   2              relay_toggle(3);
-  47   2              LOG_CRLF("CH3 toggle");
-  48   2              break;
-  49   2          case 0x10U:
-  50   2              relay_toggle(4);
-  51   2              LOG_CRLF("CH4 toggle");
-  52   2              break;
-  53   2          case 0x90U:
-  54   2          case 0xA8U:
-C51 COMPILER V9.59.0.0   MAIN                                                              12/10/2026 00:09:27 PAGE 2   
+  32           *   0xA2 → “开关机”键：4 路全部断开（实测 IR 00 FF A2 5D）
+  33           * -------------------------------------------------------------------------- */
+  34          static void on_key(uint8_t key)
+  35          {
+  36   1          switch (key)
+  37   1          {
+  38   2          case 0x30U:
+  39   2              relay_toggle(1);
+  40   2              LOG_CRLF("CH1 toggle");
+  41   2              break;
+  42   2          case 0x18U:
+  43   2              relay_toggle(2);
+  44   2              LOG_CRLF("CH2 toggle");
+  45   2              break;
+  46   2          case 0x7AU:
+  47   2              relay_toggle(3);
+  48   2              LOG_CRLF("CH3 toggle");
+  49   2              break;
+  50   2          case 0x10U:
+  51   2              relay_toggle(4);
+  52   2              LOG_CRLF("CH4 toggle");
+  53   2              break;
+  54   2          case 0x90U:
+C51 COMPILER V9.59.0.0   MAIN                                                              12/16/2026 20:44:05 PAGE 2   
 
-  55   2              LOG_CRLF("running light ON");
-  56   2              relay_run_light_on();
-  57   2              break;
-  58   2          case 0x02U:
-  59   2          case 0xC2U:
-  60   2              LOG_CRLF("running light OFF");
-  61   2              relay_run_light_off();
-  62   2              break;
-  63   2          case 0x22U:
-  64   2              relay_toggle_all();
-  65   2              LOG_CRLF("toggle all");
-  66   2              break;
-  67   2          default:
-  68   2              LOG_CRLF("unknown key");
-  69   2              break;
-  70   2          }
-  71   1      }
-  72          
-  73          void main(void)
-  74          {
-  75   1          uint8_t key;
-  76   1          uint8_t bus;
-  77   1          bit present;
-  78   1          bit ok;
-  79   1      
-  80   1          board_init();
-  81   1          delay_init();
-  82   1          i2c_init();
-  83   1      
-  84   1          /* ---- 第一优先：让 4 路继电器处于断开状态 ---- */
-  85   1          present = i2c_probe(PCF8574_ADDR7);     /* 只探 ACK，不会改变输出 */
-  86   1          ok = relay_init();
-  87   1          bus = i2c_bus_levels();
+  55   2          case 0xA8U:
+  56   2              LOG_CRLF("running light ON");
+  57   2              relay_run_light_on();
+  58   2              break;
+  59   2          case 0x02U:
+  60   2          case 0xC2U:
+  61   2              LOG_CRLF("running light OFF");
+  62   2              relay_run_light_off();
+  63   2              break;
+  64   2          case 0x22U:
+  65   2              relay_toggle_all();
+  66   2              LOG_CRLF("toggle all");
+  67   2              break;
+  68   2          case 0xA2U:                    /* 遥控器“开关机”键（实测 IR 00 FF A2 5D）*/
+  69   2              relay_all_off();
+  70   2              LOG_CRLF("all OFF (power key)");
+  71   2              break;
+  72   2          default:
+  73   2              LOG_CRLF("unknown key");
+  74   2              break;
+  75   2          }
+  76   1      }
+  77          
+  78          void main(void)
+  79          {
+  80   1          uint8_t key;
+  81   1          uint8_t bus;
+  82   1          bit present;
+  83   1          bit ok;
+  84   1      #if CFG_IR_DEBUG
+  85   1          uint16_t hb;                   /* 心跳用：约每 0.1s 溢出一次 */
+  86   1          uint8_t  hb8;
+  87   1      #endif
   88   1      
-  89   1          /* 空闲时 SCL/SDA 必须都是高（0x03）。不是的话整条链路不可信，
-  90   1           * 后面既不打流水灯自检，也不在按键时反复写一个没接好的总线。 */
-  91   1          if (bus != 0x03U || !present)
-  92   1          {
-  93   2              ok = 0;
-  94   2          }
-  95   1      
-  96   1          /* ---- 之后才是调试输出 ---- */
-  97   1          LOG_INIT();
-  98   1          LOG_EOL();
-  99   1          LOG_CRLF("HVI-4CH  STC8G1K08A-36I-SOP8 + PCF8574 @0x20");
- 100   1      
- 101   1          LOG_S("pcf8574 ");
- 102   1          LOG_CRLF(present ? "ACK" : "NACK");
- 103   1      
- 104   1          LOG_S("bus level=0x");
- 105   1          LOG_HEX(bus);
- 106   1          LOG_S(" i2c_err=");
- 107   1          LOG_HEX(i2c_err);
- 108   1          LOG_EOL();
- 109   1      
- 110   1          if (ok)
- 111   1          {
- 112   2              LOG_CRLF("relay expander OK, all channels OFF");
- 113   2          }
- 114   1          else
- 115   1          {
- 116   2              LOG_CRLF("relay expander FAULT (check SCL/SDA pull-ups & A2A1A0)");
-C51 COMPILER V9.59.0.0   MAIN                                                              12/10/2026 00:09:27 PAGE 3   
+  89   1      #if CFG_IR_DEBUG
+  90   1          hb = 0;
+  91   1          hb8 = 0;
+  92   1      #endif
+  93   1      
+  94   1          /* ---- 第 0 段：最先只配串口，打一行。只要看到 [B1] 就证明：
+  95   1           *      芯片在跑用户程序（没卡在 ISP/复位里） + 串口 + 波特率 都对。
+  96   1           *      之后每一段再打 [B2]/[B3]/[B4]，卡在哪一步一目了然。 ---- */
+  97   1          P3M1 = 0x00;
+  98   1          P3M0 = 0x00;
+  99   1          P30 = 1;
+ 100   1          P31 = 1;
+ 101   1          LOG_INIT();
+ 102   1      #if CFG_IR_DEBUG
+ 103   1          LOG_EOL();
+ 104   1          LOG_CRLF("[B1] uart alive: 115200 8N1, FOSC=22.1184MHz");
+ 105   1      #else
+                  LOG_EOL();
+              #endif
+ 108   1      
+ 109   1          board_init();
+ 110   1          delay_init();
+ 111   1      #if CFG_IR_DEBUG
+ 112   1          LOG_CRLF("[B2] board_init + delay_init ok");
+ 113   1      #endif
+ 114   1      
+ 115   1          i2c_init();
+ 116   1      #if CFG_IR_DEBUG
+C51 COMPILER V9.59.0.0   MAIN                                                              12/16/2026 20:44:05 PAGE 3   
 
- 117   2          }
- 118   1      
- 119   1          ir_init();
- 120   1          LOG_CRLF("IR ready (INT2/P5.4)");
- 121   1      
- 122   1      #if CFG_RELAY_SELF_TEST
+ 117   1          LOG_CRLF("[B3] i2c_init ok");
+ 118   1      #endif
+ 119   1      
+ 120   1          /* ---- 第一优先：让 4 路继电器处于断开状态 ---- */
+ 121   1          present = i2c_probe(PCF8574_ADDR7);     /* 只探 ACK，不会改变输出 */
+ 122   1          ok = relay_init();
+ 123   1          bus = i2c_bus_levels();
+ 124   1      #if CFG_IR_DEBUG
+ 125   1          LOG_CRLF("[B4] probe + relay_init + bus_levels ok");
+ 126   1      #endif
+ 127   1      
+ 128   1          /* 空闲时 SCL/SDA 必须都是高（0x03）。不是的话整条链路不可信，
+ 129   1           * 后面既不打流水灯自检，也不在按键时反复写一个没接好的总线。 */
+ 130   1          if (bus != 0x03U || !present)
+ 131   1          {
+ 132   2              ok = 0;
+ 133   2          }
+ 134   1      
+ 135   1          /* ---- 之后才是调试输出 ---- */
+ 136   1          LOG_EOL();
+ 137   1          LOG_CRLF("HVI-4CH  STC8G1K08A-36I-SOP8 + PCF8574 @0x20  [fw=1216-pwroff]");
+ 138   1      
+ 139   1          LOG_S("pcf8574 ");
+ 140   1          LOG_CRLF(present ? "ACK" : "NACK");
+ 141   1      
+ 142   1          LOG_S("bus level=0x");
+ 143   1          LOG_HEX(bus);
+ 144   1          LOG_S(" i2c_err=");
+ 145   1          LOG_HEX(i2c_err);
+ 146   1          LOG_EOL();
+ 147   1      
+ 148   1          if (ok)
+ 149   1          {
+ 150   2              LOG_CRLF("relay expander OK, all channels OFF");
+ 151   2          }
+ 152   1          else
+ 153   1          {
+ 154   2              LOG_CRLF("relay expander FAULT (check SCL/SDA pull-ups & A2A1A0)");
+ 155   2          }
+ 156   1      
+ 157   1          ir_init();
+ 158   1          LOG_CRLF("IR ready (INT2/P5.4)");
+ 159   1      
+ 160   1      #if CFG_IR_DEBUG
+ 161   1          /* 三个寄存器/引脚回读，确认配置真的写进去了：
+ 162   1           *   p54 正常空闲应为 1（1838B 无信号时输出高）
+ 163   1           *   rstcfg 应为 00（P54RST 已清、LVD 已关）
+ 164   1           *   intclko 应含 0x10（EX2 已开）*/
+ 165   1          LOG_S("dbg p54=");
+ 166   1          LOG_HEX((uint8_t)PIN_IR);
+ 167   1          LOG_S(" rstcfg=");
+ 168   1          LOG_HEX(RSTCFG);
+ 169   1          LOG_S(" intclko=");
+ 170   1          LOG_HEX(INTCLKO);
+ 171   1          LOG_S(" ir_dbgbuf=");
+ 172   1          LOG_DEC((uint8_t)IR_DBG_MAX);
+ 173   1          LOG_EOL();
+ 174   1          LOG_CRLF("IRdbg ON: line 'IR33: 194 32 16..' unit=128 tick (~69us)");
+ 175   1      #endif
+ 176   1      
+ 177   1      #if CFG_RELAY_SELF_TEST
                   if (ok)
+C51 COMPILER V9.59.0.0   MAIN                                                              12/16/2026 20:44:05 PAGE 4   
+
                   {
                       LOG_CRLF("self test start");
                       relay_self_check();
@@ -143,42 +200,101 @@ line level    source
                       LOG_EOL();
                   }
               #endif
- 132   1      
- 133   1          while (1)
- 134   1          {
- 135   2              relay_poll();
- 136   2      
- 137   2              if (ir_read_key(&key))
- 138   2              {
- 139   3                  LOG_S("IR ");
- 140   3                  LOG_HEX(ir_raw[0]);
- 141   3                  LOG_S(" ");
- 142   3                  LOG_HEX(ir_raw[1]);
- 143   3                  LOG_S(" ");
- 144   3                  LOG_HEX(ir_raw[2]);
- 145   3                  LOG_S(" ");
- 146   3                  LOG_HEX(ir_raw[3]);
- 147   3                  LOG_S("  key=0x");
- 148   3                  LOG_HEX(key);
- 149   3                  LOG_EOL();
- 150   3      
- 151   3                  on_key(key);
- 152   3      
- 153   3                  relay_poll();              /* 立刻生效，不等下一轮 */
- 154   3                  LOG_S("state=0x");
- 155   3                  LOG_HEX(relay_state());
- 156   3                  LOG_EOL();
- 157   3              }
- 158   2          }
- 159   1      }
+ 187   1      
+ 188   1          while (1)
+ 189   1          {
+ 190   2              relay_poll();
+ 191   2      
+ 192   2      #if CFG_IR_DEBUG
+ 193   2              /* 一段原始边沿录完了 → 打成一行：
+ 194   2               *   数值 = (边沿间隔 tick 数) >> 7，@22.1184MHz 1 单位 ≈ 69.4us
+ 195   2               *   正常 NEC：引导 ≈194，位1 ≈32，位0 ≈16，一整帧共 33 个数 */
+ 196   2              if (ir_dbg_done)
+ 197   2              {
+ 198   3                  uint8_t i;
+ 199   3      
+ 200   3                  LOG_S("IR");
+ 201   3                  LOG_DEC(ir_dbg_cnt);
+ 202   3                  LOG_S(":");
+ 203   3                  for (i = 0; i < ir_dbg_cnt; i++)
+ 204   3                  {
+ 205   4                      LOG_S(" ");
+ 206   4                      LOG_DEC(ir_dbg_buf[i]);
+ 207   4                  }
+ 208   3                  LOG_EOL();
+ 209   3                  ir_dbg_release();
+ 210   3              }
+ 211   2      
+ 212   2              /* 心跳：证明串口活着 + 看 INT2 有没有被打到 + 看 P5.4 空闲电平 */
+ 213   2              hb++;
+ 214   2              if (hb == 0U)
+ 215   2              {
+ 216   3                  hb8++;
+ 217   3                  if (hb8 >= 8U)
+ 218   3                  {
+ 219   4                      hb8 = 0;
+ 220   4                      LOG_S("hb p54=");
+ 221   4                      LOG_DEC((uint8_t)PIN_IR);
+ 222   4                      LOG_S(" edges=");
+ 223   4                      LOG_HEX((uint8_t)(ir_edge_cnt >> 8));
+ 224   4                      LOG_HEX((uint8_t)ir_edge_cnt);
+ 225   4                      LOG_S(" keys=");
+ 226   4                      LOG_HEX((uint8_t)(ir_key_cnt >> 8));
+ 227   4                      LOG_HEX((uint8_t)ir_key_cnt);
+ 228   4                      LOG_EOL();
+ 229   4                  }
+ 230   3              }
+ 231   2      #endif
+ 232   2      
+ 233   2              if (ir_read_key(&key))
+ 234   2              {
+ 235   3                  LOG_S("IR ");
+ 236   3                  LOG_HEX(ir_raw[0]);
+ 237   3                  LOG_S(" ");
+ 238   3                  LOG_HEX(ir_raw[1]);
+ 239   3                  LOG_S(" ");
+ 240   3                  LOG_HEX(ir_raw[2]);
+C51 COMPILER V9.59.0.0   MAIN                                                              12/16/2026 20:44:05 PAGE 5   
+
+ 241   3                  LOG_S(" ");
+ 242   3                  LOG_HEX(ir_raw[3]);
+ 243   3                  LOG_S("  key=0x");
+ 244   3                  LOG_HEX(key);
+ 245   3                  LOG_EOL();
+ 246   3      
+ 247   3                  on_key(key);
+ 248   3      
+ 249   3                  relay_poll();              /* 立刻生效，不等下一轮 */
+ 250   3                  LOG_S("state=0x");
+ 251   3                  LOG_HEX(relay_state());
+ 252   3      #if CFG_IR_DEBUG
+ 253   3                  /* 回读 PCF8574 实际引脚 + I2C 错误码：
+ 254   3                   * 用来区分“写没发出去”（err/NACK）还是“写出了但外面没动作”（�
+             -�件驱动）*/
+ 255   3                  LOG_S(" err=");
+ 256   3                  LOG_HEX(i2c_err);
+ 257   3                  LOG_S(" pcf=");
+ 258   3                  if (pcf_read(&bus))
+ 259   3                  {
+ 260   4                      LOG_HEX(bus);
+ 261   4                  }
+ 262   3                  else
+ 263   3                  {
+ 264   4                      LOG_S("NACK");
+ 265   4                  }
+ 266   3      #endif
+ 267   3                  LOG_EOL();
+ 268   3              }
+ 269   2          }
+ 270   1      }
 
 
 MODULE INFORMATION:   STATIC OVERLAYABLE
-   CODE SIZE        =    409    ----
-   CONSTANT SIZE    =    327    ----
+   CODE SIZE        =    769    ----
+   CONSTANT SIZE    =    636    ----
    XDATA SIZE       =   ----    ----
    PDATA SIZE       =   ----    ----
-   DATA SIZE        =   ----       2
+   DATA SIZE        =   ----       6
    IDATA SIZE       =   ----    ----
    BIT SIZE         =   ----       2
 END OF MODULE INFORMATION.
