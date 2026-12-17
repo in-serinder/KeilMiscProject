@@ -15,3 +15,4 @@
 - OLED 界面只做英文 8x8（用户明确不需要中文），装饰风格：反白标题/徽标、格栅电量条、中心 0 轴双向电流条、底部 1px 滚动 RAW 条。
 - 参考实现风格沿用 `../51_24Cxx_Copier/firmware`（分层、中文注释、README 含构建数据与踩坑记录）。
 - 用户偏好：直接动手实现、给可编译验证的结果；驱动放 `DRIVER/`。
+- 已入库：`.gitignore` 忽略 Objects/Listings/uvopt/uvgui/hex/build.log；commit `b4eb044` 已推送到 origin/master（2026-12-17）。实板结论：OLED 硬件 I2C 正常；ACS712 6A 误报根因是模块输出跳线帽未插（后插上正常，FILTER 装 56nF）；18650 raw≈806≈3.94V。
