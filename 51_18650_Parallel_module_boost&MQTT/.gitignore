@@ -1,0 +1,16 @@
+# Keil uVision 构建产物与本机窗口布局（不入库）
+Objects/
+Listings/
+*.obj
+*.OBJ
+*.lst
+*.LST
+*.m51
+*.M51
+*.lnp
+*.hex
+*.build_log.htm
+build.log
+*.uvgui.*
+*.uvopt
+*.uvguix.*
