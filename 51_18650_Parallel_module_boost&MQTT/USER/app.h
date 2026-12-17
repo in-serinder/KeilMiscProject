@@ -31,9 +31,15 @@
 #define CFG_ACS_RANGE_MA        5000    /* 量程 ±5A */
 #define CFG_CUR_DEADBAND_MA     40      /* |I| < 40mA 判为空载 (零点抖动/噪声) */
 
-/* 1 = 电流为正(ADC 高于零点) 判为 IN (流入电池/充电); 0 = 取反 (ACS712 IP+/IP- 接反时改) */
+/* 电流方向 (ACS712 输出相对零点 raw 的大小):
+ *   0 = 取反 (本板实测默认):
+ *         ADC > 零点 -> 负 / OUT (电池对外输出, "-x.xxA [OUT]")
+ *         ADC < 零点 -> 正 / IN  (流入电池充电, "+x.xxA [ IN ]")
+ *   1 = 不取反:
+ *         ADC > 零点 -> 正 / IN,  ADC < 零点 -> 负 / OUT
+ * 若换了 ACS712 的 IP+/IP- 接线方向或检流电阻位置, 改此宏即可 */
 #ifndef CFG_CUR_POS_IS_IN
-#define CFG_CUR_POS_IS_IN       1
+#define CFG_CUR_POS_IS_IN       0
 #endif
 
 #define CFG_SAMPLE_TIMES        8       /* 单次测量: 每通道平均次数 (<=16) */

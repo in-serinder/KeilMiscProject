@@ -7,7 +7,7 @@ OLED 接口：**STC8G 硬件 I2C 主机**（`P_SW2.I2C_S=01` → SCL=P5.4 / SDA=
 当前构建结果（`UV4 -r`，**正式模式 `CFG_DEBUG_UART=0` 为默认**）：
 
 ```
-Program Size: data=89.1  xdata=224  code=6314      (hex 末地址 0x1855)
+Program Size: data=89.1  xdata=224  code=6325      (hex 末地址 0x185F)
 0 Error(s), 0 Warning(s)
 ```
 
@@ -261,7 +261,7 @@ if (SSD13XX_Init()) {                 /* 硬件 I2C 探测 0x3C/0x3D + 初始化
 ### 校准（正式模式 / 看滚动条）
 
 * **ACS712 零点**：空载时看滚动条 `I:` 的 RAW，把 `app.h` 的 `CFG_ACS_ZERO_RAW` 改成该值。
-* **方向反了**：`CFG_CUR_POS_IS_IN` 改 0。
+* **方向**：`CFG_CUR_POS_IS_IN`（默认 **0**：本板实测输出电流为 `OUT` 负号、充电为 `IN` 正号；若反了改成 1）。
 * **电压偏差**：按实测 VCC 改 `CFG_VREF_MV`；分压按实际改 `CFG_SOLAR_R1/R2`、`CFG_BOOST_R1_X10/R2`。
 * **18650/太阳能显示慢速平均**：`app.h` 的 `CFG_SLOW_AVG_TICKS`（默认 24 ≈ 6s）：
   每次 `App_Measure()`（约 250ms）采 8 样本均值并累加，满 24 次才发布新的电压/电量，
@@ -324,7 +324,7 @@ if (SSD13XX_Init()) {                 /* 硬件 I2C 探测 0x3C/0x3D + 初始化
 | ADS712 电流 | 0.035A 实测正常；此前 ±6A 为模块输出跳线帽未插（VIOUT 未接到 P3.0）所致；FILTER 对地 56nF 后读数稳定 |
 | 18650 | raw≈806 ≈ 3.94V（1S 锂电正常）；约 6s 慢速平均，电压/电量稳定不闪 |
 | 5V 升压 / 太阳能 | 走同一 ADC 驱动（`CFG_SOLAR_R1/R2=82k/10k`、`CFG_BOOST_R1/R2=5.1k/10k`），按需用 `CFG_VREF_MV` / 分压宏校准 |
-| 构建 | 正式版 `CFG_DEBUG_UART=0`：`data=89.1 xdata=224 code=6314`，0 Error 0 Warning；调试版 `code=7970` |
+| 构建 | 正式版 `CFG_DEBUG_UART=0`：`data=89.1 xdata=224 code=6325`，0 Error 0 Warning；调试版 `code=7970` |
 
 **上板小贴士**
 
