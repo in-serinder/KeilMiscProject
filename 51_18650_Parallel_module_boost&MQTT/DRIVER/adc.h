@@ -38,6 +38,6 @@
 void AdcSetRate(void);                  /* 官方速率配置: 394.971KSPS@22.1184MHz */
 void Adc_Init(void);
 uint16_t Adc_Read(uint8_t ch);          /* 单次转换, 0..1023; 超时返回 ADC_TIMEOUT */
-uint16_t Adc_ReadAvg(uint8_t ch, uint8_t times); /* 换通道丢弃首样本 + 多次平均; 全超时返回 ADC_TIMEOUT */
+uint16_t Adc_ReadAvg(uint8_t ch, uint8_t times); /* 换通道丢弃首样本 + 去极值平均(去掉最大/最小); 全超时返回 ADC_TIMEOUT */
 
 #endif /* __ADC_H__ */

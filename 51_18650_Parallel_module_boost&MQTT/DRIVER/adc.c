@@ -70,9 +70,16 @@ uint16_t Adc_Read(uint8_t ch)
 	return res;
 }
 
+/* 抗尖峰平均: 采 times 个样本, 去掉 1 个最小值 + 1 个最大值, 其余求均值。
+ * 单个异常样本 (如转换读回 0 / 满量程毛刺) 不会把结果拉偏:
+ *   8 样本里 1 个 0 时普通平均会从 578 掉到 506, 去极值后仍是 578 不变。
+ * times < 3 时退化为普通平均。 */
 uint16_t Adc_ReadAvg(uint8_t ch, uint8_t times)
 {
 	uint16_t sum = 0;
+	uint16_t loop_sum = 0;
+	uint16_t minv = 0xFFFFu;
+	uint16_t maxv = 0;
 	uint16_t v;
 	uint8_t i, n = 0;
 
@@ -91,7 +98,15 @@ uint16_t Adc_ReadAvg(uint8_t ch, uint8_t times)
 		v = Adc_Read(ch);
 		if (v != ADC_TIMEOUT)
 		{
-			sum += v;
+			loop_sum += v;
+			if (v < minv)
+			{
+				minv = v;
+			}
+			if (v > maxv)
+			{
+				maxv = v;
+			}
 			n++;
 		}
 	}
@@ -99,5 +114,12 @@ uint16_t Adc_ReadAvg(uint8_t ch, uint8_t times)
 	{
 		return ADC_TIMEOUT;
 	}
-	return (uint16_t)((sum + (n >> 1)) / n);	/* 四舍五入 */
+	if (n <= 2)
+	{
+		return (uint16_t)((loop_sum + (n >> 1)) / n);
+	}
+
+	/* n <= 16 时 sum <= 16368 不溢出 uint16 */
+	sum = (uint16_t)(loop_sum - minv - maxv);
+	return (uint16_t)((sum + ((n - 2) >> 1)) / (n - 2));	/* 四舍五入 */
 }

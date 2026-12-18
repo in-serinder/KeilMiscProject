@@ -42,7 +42,18 @@
 #define CFG_CUR_POS_IS_IN       0
 #endif
 
-#define CFG_SAMPLE_TIMES        8       /* 单次测量: 每通道平均次数 (<=16) */
+#define CFG_SAMPLE_TIMES        8       /* 单次测量: 每通道采样次数 (<=16, 去极值平均) */
+
+/* ---- 电流显示抗尖峰 (帧层, App_Measure 约 250ms/帧) ----
+ * 采样层: Adc_ReadAvg 已"去极值平均"(去掉最大/最小再平均), 单个异常样本不进均值。
+ * 帧层:
+ *   1) |新值 - 当前显示值| <= CFG_CUR_SPIKE_MA: 认为正常波动, 轻平滑跟随 (CFG_CUR_IIR_SHIFT)
+ *   2) 超过阈值: 先按"疑似尖峰"处理, 保持上一次显示值; 若连续 2 帧都停在新值附近,
+ *      判定为真实变化 (如负载通断) 立即切换 -> 真实跳变约 0.5s 内跟上, 单帧尖峰不显示。
+ * 调参: CFG_CUR_SPIKE_MA 越小越抑噪但真实小变化确认更慢; 0 不可用(回落为全确认)。
+ *       CFG_CUR_IIR_SHIFT=2 即 /4 平滑 (0=不平滑)。 */
+#define CFG_CUR_SPIKE_MA        300
+#define CFG_CUR_IIR_SHIFT       2
 /* 太阳能 / 18650 显示值的慢速平均窗口: App_Measure 每约 250ms 调用一次,
  * 24 次 ≈ 6s 发布一次均值, 屏上电压/电量不再快速跳字 (5~10s 范围可调) */
 #define CFG_SLOW_AVG_TICKS      24
